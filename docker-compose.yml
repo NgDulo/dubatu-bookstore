@@ -1,0 +1,63 @@
+services:
+  db:
+    image: mariadb:10.11
+    container_name: dubatu_db
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASS:-dubatu_root_2026}
+      MARIADB_DATABASE: ${DB_NAME:-bookstoredb}
+      MARIADB_USER: ${DB_USER:-dubatu}
+      MARIADB_PASSWORD: ${DB_PASS:-dubatu_secret_2026}
+    ports:
+      - "${DB_HOST_PORT:-3307}:3306"
+    volumes:
+      - dubatu_mysql_data:/var/lib/mysql
+      - ./database/bookstoredb_deploy.sql:/docker-entrypoint-initdb.d/01-bookstoredb.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dubatu_web
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    environment:
+      PORT: 80
+      DB_HOST: db
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME:-bookstoredb}
+      DB_USER: ${DB_USER:-dubatu}
+      DB_PASS: ${DB_PASS:-dubatu_secret_2026}
+      DB_SSL: "0"
+      PARTNER_API_KEY: ${PARTNER_API_KEY:-DUBATU-PARTNER-2026}
+      VIETQR_BANK_ID: ${VIETQR_BANK_ID:-MB}
+      VIETQR_BANK_NAME: ${VIETQR_BANK_NAME:-MB Bank (Ngân hàng Quân Đội)}
+      VIETQR_ACCOUNT_NO: ${VIETQR_ACCOUNT_NO:-1205407868}
+      VIETQR_ACCOUNT_NAME: ${VIETQR_ACCOUNT_NAME:-NGUYEN THI ANH THU}
+
+  phpmyadmin:
+    image: phpmyadmin:5-apache
+    container_name: dubatu_pma
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${PMA_PORT:-8081}:80"
+    environment:
+      PMA_HOST: db
+      PMA_PORT: 3306
+      UPLOAD_LIMIT: 32M
+
+volumes:
+  dubatu_mysql_data:

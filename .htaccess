@@ -1,0 +1,18 @@
+DirectoryIndex index.php
+Options -Indexes
+
+# Chặn truy cập trực tiếp vào file nhạy cảm & file cấu hình triển khai
+<FilesMatch "(^\.|Dockerfile|docker-compose\.yml|render\.yaml|DEPLOY\.md|env\.php|env\.example\.php|seed_data\.php|\.sql$)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(config|database|components)/ - [F,L]
+</IfModule>

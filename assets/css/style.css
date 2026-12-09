@@ -1,0 +1,165 @@
+/* File: assets/css/style.css — Hệ thống giao diện Nhà sách DUBATU */
+
+:root {
+    --paper: #FBF9F5;
+    --linen: #F4EFE6;
+    --surface: #FFFFFF;
+    --border: #E6DFD3;
+    --ink: #1F1D1A;
+    --ink-soft: #4A463F;
+    --muted: #78716C;
+    --forest: #1B4332;
+    --forest-hover: #143326;
+    --forest-soft: #EDF4F0;
+    --terracotta: #B83B2A;
+    --terracotta-hover: #962E20;
+    --terracotta-soft: #FDF1EE;
+}
+
+html {
+    scroll-behavior: smooth;
+}
+
+body {
+    font-family: 'Be Vietnam Pro', system-ui, -apple-system, sans-serif;
+    background-color: var(--paper);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+}
+
+.font-serif-editorial {
+    font-family: 'Lora', Georgia, 'Times New Roman', serif;
+}
+
+.font-mono-code {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Khung bìa sách tỷ lệ đứng có chiều sâu gáy sách tự nhiên */
+.book-stage {
+    background-color: var(--linen);
+    background-image: radial-gradient(circle at 50% 35%, rgba(255, 255, 255, 0.72), rgba(244, 239, 230, 0.95));
+}
+
+.book-cover-frame {
+    position: relative;
+    aspect-ratio: 2 / 3;
+    border-radius: 3px 6px 6px 3px;
+    overflow: hidden;
+    box-shadow:
+        0 10px 20px -10px rgba(31, 29, 26, 0.32),
+        0 2px 6px -1px rgba(31, 29, 26, 0.12);
+    transition: transform 0.28s ease, box-shadow 0.28s ease;
+}
+
+.book-cover-frame::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+        90deg,
+        rgba(0, 0, 0, 0.16) 0%,
+        rgba(255, 255, 255, 0.26) 4%,
+        rgba(0, 0, 0, 0.06) 7%,
+        transparent 14%
+    );
+    border-radius: inherit;
+}
+
+.book-card {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    transition: border-color 0.22s ease, box-shadow 0.22s ease, transform 0.22s ease;
+}
+
+.book-card:hover {
+    border-color: #CFC5B4;
+    box-shadow: 0 12px 26px -14px rgba(31, 29, 26, 0.18);
+    transform: translateY(-2px);
+}
+
+.book-card:hover .book-cover-frame {
+    transform: translateY(-2px);
+    box-shadow:
+        0 14px 24px -10px rgba(31, 29, 26, 0.36),
+        0 4px 10px -2px rgba(31, 29, 26, 0.14);
+}
+
+/* Thẻ voucher dạng cuống vé nhà sách */
+.voucher-ticket {
+    position: relative;
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+}
+
+.voucher-ticket::before,
+.voucher-ticket::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background-color: var(--linen);
+    border: 1px solid var(--border);
+    transform: translateY(-50%);
+}
+
+.voucher-ticket::before {
+    left: -8px;
+}
+
+.voucher-ticket::after {
+    right: -8px;
+}
+
+/* Menu dropdown danh mục con trên thanh điều hướng */
+.nav-dropdown-panel {
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(6px);
+    transition: opacity 0.18s ease, transform 0.18s ease, visibility 0.18s ease;
+}
+
+.nav-dropdown:hover .nav-dropdown-panel,
+.nav-dropdown:focus-within .nav-dropdown-panel {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+}
+
+/* Ẩn thanh cuộn phụ cho thanh tab ngang */
+.no-scrollbar::-webkit-scrollbar {
+    display: none;
+}
+.no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+}
+
+/* Toast thông báo nhỏ gọn */
+.dubatu-toast {
+    animation: toastSlideIn 0.25s ease forwards;
+}
+
+@keyframes toastSlideIn {
+    from {
+        opacity: 0;
+        transform: translateY(10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+/* Hỗ trợ in hóa đơn / đơn hàng */
+@media print {
+    header, footer, .no-print {
+        display: none !important;
+    }
+    body {
+        background: #ffffff !important;
+    }
+}

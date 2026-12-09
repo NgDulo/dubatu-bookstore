@@ -1,0 +1,11 @@
+.git
+.gitignore
+config/env.php
+.env
+database/
+docker-compose.yml
+render.yaml
+DEPLOY.md
+*.rar
+*.zip
+*.log

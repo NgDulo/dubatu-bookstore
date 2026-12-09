@@ -1,0 +1,23 @@
+# Render Blueprint — Deploy tự động bằng Docker trên https://render.com
+services:
+  - type: web
+    name: dubatu-bookstore
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api.php?action=init
+    envVars:
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        value: "4000"
+      - key: DB_NAME
+        value: "bookstoredb"
+      - key: DB_USER
+        sync: false
+      - key: DB_PASS
+        sync: false
+      - key: DB_SSL
+        value: "1"
+      - key: PARTNER_API_KEY
+        value: "DUBATU-PARTNER-2026"
