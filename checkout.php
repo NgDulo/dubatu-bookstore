@@ -243,6 +243,13 @@ require_once __DIR__ . '/header.php';
                                 <p class="text-xs text-stone-500 mt-0.5">Mở ứng dụng ngân hàng bất kỳ, quét mã để tự động điền đúng số tiền và nội dung.</p>
                             </div>
 
+                            <!-- Trạng thái đối soát dòng tiền tự động (polling 5 giây/lần) -->
+                            <div id="livePayStatusBanner"
+                                 class="text-xs px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-center justify-center gap-2 font-medium">
+                                <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+                                <span>Đang chờ hệ thống tự động đối soát giao dịch chuyển khoản...</span>
+                            </div>
+
                             <div class="p-3 bg-white border border-sand rounded-xl inline-block shadow-xs">
                                 <img src="<?= htmlspecialchars($orderData['vietqr_url']) ?>"
                                      alt="VietQR MB Bank <?= htmlspecialchars($orderData['acc_no']) ?>"
@@ -286,6 +293,30 @@ require_once __DIR__ . '/header.php';
                                 </div>
                             </div>
                         </div>
+
+                        <script>
+                            (function pollPaymentStatus() {
+                                const code  = <?= json_encode($orderData['order_code']) ?>;
+                                const phone = <?= json_encode($orderData['customer_phone']) ?>;
+                                const banner = document.getElementById('livePayStatusBanner');
+                                let stopped = false;
+
+                                async function checkNow() {
+                                    if (stopped) return;
+                                    try {
+                                        const res = await fetch('order_status.php?order_code=' + encodeURIComponent(code) + '&phone=' + encodeURIComponent(phone));
+                                        if (!res.ok) return;
+                                        const data = await res.json();
+                                        if (data.ok && data.is_paid) {
+                                            stopped = true;
+                                            banner.className = 'text-xs px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex items-center justify-center gap-2 font-semibold';
+                                            banner.innerHTML = '<i class="fa-solid fa-circle-check text-emerald-600"></i><span>Thanh toán VietQR đã được đối soát &amp; xác nhận tự động!</span>';
+                                        }
+                                    } catch (e) {}
+                                }
+                                setInterval(checkNow, 5000);
+                            })();
+                        </script>
                     <?php else: ?>
                         <div class="bg-paper border border-sand rounded-xl p-6 space-y-3">
                             <div class="inline-flex items-center gap-2 text-forest font-semibold text-sm">

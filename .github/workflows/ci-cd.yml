@@ -1,0 +1,81 @@
+name: DUBATU CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  php-lint:
+    name: "1. PHP 8.2 Syntax Check"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+
+      - name: Lint all PHP files
+        run: |
+          find . -name "*.php" -not -path "./.git/*" -print0 | xargs -0 -n1 php -l
+
+  docker-integration-test:
+    name: "2. Docker Build & Integration Smoke Test"
+    runs-on: ubuntu-latest
+    needs: php-lint
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Build & start Docker Compose stack (Web + MariaDB)
+        run: |
+          docker compose up -d --build db web
+          echo "Waiting for web container to be ready..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8080/api.php?action=init > /dev/null; then
+              echo "Web container is ready!"
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Verify Homepage, REST API, Security & Webhook Idempotency
+        run: |
+          set -e
+          # 1. Homepage HTTP 200
+          STATUS_HOME=$(curl -s -o /tmp/home.html -w "%{http_code}" http://localhost:8080/)
+          test "$STATUS_HOME" -eq 200
+          grep -q "DUBATU" /tmp/home.html
+
+          # 2. REST API init returns 140 books
+          curl -sf http://localhost:8080/api.php?action=init > /tmp/api.json
+          python3 -c "import json; d=json.load(open('/tmp/api.json')); assert d['status']=='success' and len(d['books'])==140, len(d.get('books',[]))"
+
+          # 3. .htaccess blocks config/db.php (403)
+          STATUS_CFG=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/config/db.php)
+          test "$STATUS_CFG" -eq 403
+
+          # 4. Webhook rejects missing secret (401)
+          STATUS_WH_UNAUTH=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8080/webhook_payment.php -H "Content-Type: application/json" -d '{}')
+          test "$STATUS_WH_UNAUTH" -eq 401
+
+          # 5. Webhook accepts valid secret & enforces idempotency (TRUNG_GIAO_DICH on replay)
+          curl -sf -X POST http://localhost:8080/webhook_payment.php \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Apikey DUBATU-WEBHOOK-2026" \
+            -d '{"id":"CI_TEST_TX_001","gateway":"MBBank","transferType":"in","transferAmount":120000,"content":"THANH TOAN DBT999999"}' > /tmp/wh1.json
+          python3 -c "import json; d=json.load(open('/tmp/wh1.json')); assert d['success'] and d['results'][0]['match_status']=='KHONG_KHOP_MA'"
+
+          curl -sf -X POST http://localhost:8080/webhook_payment.php \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Apikey DUBATU-WEBHOOK-2026" \
+            -d '{"id":"CI_TEST_TX_001","gateway":"MBBank","transferType":"in","transferAmount":120000,"content":"THANH TOAN DBT999999"}' > /tmp/wh2.json
+          python3 -c "import json; d=json.load(open('/tmp/wh2.json')); assert d['success'] and d['results'][0]['match_status']=='TRUNG_GIAO_DICH'"
+
+      - name: Tear down test containers
+        if: always()
+        run: docker compose down -v

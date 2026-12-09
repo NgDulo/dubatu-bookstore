@@ -110,6 +110,27 @@ CREATE TABLE IF NOT EXISTS `user_cart` (
   UNIQUE KEY `uq_user_book` (`user_id`, `book_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
+CREATE TABLE IF NOT EXISTS `payment_transactions` (
+  `tx_id` int(11) NOT NULL AUTO_INCREMENT,
+  `gateway_tx_id` varchar(100) NOT NULL,
+  `gateway_name` varchar(50) NOT NULL DEFAULT 'SEPAY',
+  `order_id` int(11) DEFAULT NULL,
+  `extracted_order_code` varchar(30) DEFAULT NULL,
+  `transfer_amount` decimal(18,0) NOT NULL,
+  `transfer_content` varchar(500) NOT NULL,
+  `bank_account` varchar(50) DEFAULT '',
+  `transfer_time` datetime DEFAULT CURRENT_TIMESTAMP,
+  `match_status` varchar(40) NOT NULL,
+  `note` varchar(300) DEFAULT '',
+  `raw_payload` text DEFAULT NULL,
+  `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`tx_id`),
+  UNIQUE KEY `uq_gateway_tx_id` (`gateway_tx_id`),
+  KEY `idx_ptx_order_id` (`order_id`),
+  KEY `idx_ptx_match_status` (`match_status`),
+  CONSTRAINT `payment_transactions_ibfk_1` FOREIGN KEY (`order_id`) REFERENCES `orders` (`order_id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
 INSERT INTO `categories` (`category_id`, `parent_id`, `name`, `slug`, `icon`) VALUES
 (1, NULL, 'Sách Việt Nam', 'sach-viet-nam', 'fa-book-open'),
 (2, NULL, 'Foreign Books', 'foreign-books', 'fa-globe'),

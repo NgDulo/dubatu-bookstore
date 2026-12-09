@@ -8,7 +8,7 @@ if (!isAdmin()) {
 }
 
 $activeTab = $_GET['tab'] ?? 'orders';
-if (!in_array($activeTab, ['orders', 'books', 'promos', 'users'], true)) {
+if (!in_array($activeTab, ['orders', 'reconcile', 'books', 'promos', 'users'], true)) {
     $activeTab = 'orders';
 }
 
@@ -181,6 +181,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $msg = "Đã xóa mã giảm giá #{$pid}.";
             }
 
+            // 8. KIỂM THỬ / NHẬN GIAO DỊCH ĐỐI SOÁT DÒNG TIỀN (ADMIN)
+            elseif ($formType === 'simulate_webhook') {
+                $activeTab = 'reconcile';
+                $txCode    = trim($_POST['gateway_tx_id'] ?? '') ?: ('MB' . date('YmdHis') . random_int(100, 999));
+                $txAmount  = (float)($_POST['transfer_amount'] ?? 0);
+                $txContent = trim($_POST['transfer_content'] ?? '');
+                $res = reconcileIncomingTransfer($conn, [
+                    'gateway_tx_id'    => $txCode,
+                    'gateway_name'     => 'SEPAY_TEST',
+                    'transfer_amount'  => $txAmount,
+                    'transfer_content' => $txContent,
+                    'bank_account'     => VIETQR_ACCOUNT_NO,
+                    'transfer_time'    => date('Y-m-d H:i:s'),
+                ]);
+                if (empty($res['ok'])) {
+                    throw new Exception($res['message'] ?? 'Không thể xử lý giao dịch đối soát.');
+                }
+                $msg = "[{$res['match_status']}] {$res['message']} (Mã GD: {$txCode})";
+            }
+
+            // 9. ĐỐI SOÁT THỦ CÔNG GIAO DỊCH BẤT THƯỜNG (GÁN MÃ ĐƠN / XÁC NHẬN THANH TOÁN)
+            elseif ($formType === 'manual_reconcile_tx') {
+                $activeTab = 'reconcile';
+                $txId      = intval($_POST['tx_id'] ?? 0);
+                $targetCode = strtoupper(trim($_POST['target_order_code'] ?? ''));
+
+                $conn->beginTransaction();
+                $txStmt = $conn->prepare("SELECT * FROM payment_transactions WHERE tx_id = ? FOR UPDATE");
+                $txStmt->execute([$txId]);
+                $txRow = $txStmt->fetch();
+                if (!$txRow) {
+                    throw new Exception("Không tìm thấy giao dịch #{$txId}.");
+                }
+                $ordStmt = $conn->prepare("SELECT order_id, order_code, payment_status FROM orders WHERE order_code = ? FOR UPDATE");
+                $ordStmt->execute([$targetCode]);
+                $ordRow = $ordStmt->fetch();
+                if (!$ordRow) {
+                    throw new Exception("Không tìm thấy mã đơn hàng {$targetCode}.");
+                }
+                if ($ordRow['payment_status'] === 'Chờ quét VietQR') {
+                    $conn->prepare("UPDATE orders SET payment_status = 'Đã thanh toán' WHERE order_id = ?")->execute([$ordRow['order_id']]);
+                }
+                $conn->prepare("UPDATE payment_transactions SET order_id = ?, extracted_order_code = ?, match_status = 'KHOP_THANH_TOAN', note = CONCAT(note, ' | Admin đã đối soát khớp đơn #', ?) WHERE tx_id = ?")
+                     ->execute([$ordRow['order_id'], $ordRow['order_code'], $ordRow['order_code'], $txId]);
+                $conn->commit();
+                $msg = "Đã đối soát thủ công giao dịch #{$txId} khớp vào đơn #{$ordRow['order_code']}.";
+            }
+
         } catch (Exception $e) {
             if ($conn->inTransaction()) $conn->rollBack();
             $err = $e->getMessage();
@@ -189,12 +237,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // KPI tổng quan
-$totalBooks     = (int)$conn->query("SELECT COUNT(*) FROM books")->fetchColumn();
-$lowStockBooks  = (int)$conn->query("SELECT COUNT(*) FROM books WHERE stock <= 10")->fetchColumn();
-$totalOrders    = (int)$conn->query("SELECT COUNT(*) FROM orders")->fetchColumn();
-$pendingQrCount = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE payment_status = 'Chờ quét VietQR'")->fetchColumn();
-$totalUsers     = (int)$conn->query("SELECT COUNT(*) FROM users")->fetchColumn();
-$revenue        = (float)$conn->query("SELECT COALESCE(SUM(final_amount), 0) FROM orders WHERE payment_status IN ('Đã thanh toán', 'Hoàn tất')")->fetchColumn();
+$totalBooks      = (int)$conn->query("SELECT COUNT(*) FROM books")->fetchColumn();
+$lowStockBooks   = (int)$conn->query("SELECT COUNT(*) FROM books WHERE stock <= 10")->fetchColumn();
+$totalOrders     = (int)$conn->query("SELECT COUNT(*) FROM orders")->fetchColumn();
+$pendingQrCount  = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE payment_status = 'Chờ quét VietQR'")->fetchColumn();
+$totalUsers      = (int)$conn->query("SELECT COUNT(*) FROM users")->fetchColumn();
+$revenue         = (float)$conn->query("SELECT COALESCE(SUM(final_amount), 0) FROM orders WHERE payment_status IN ('Đã thanh toán', 'Hoàn tất')")->fetchColumn();
+$totalCashIn     = (float)$conn->query("SELECT COALESCE(SUM(transfer_amount), 0) FROM payment_transactions")->fetchColumn();
+$totalTxCount    = (int)$conn->query("SELECT COUNT(*) FROM payment_transactions")->fetchColumn();
+$matchedTxCount  = (int)$conn->query("SELECT COUNT(*) FROM payment_transactions WHERE match_status IN ('KHOP_THANH_TOAN', 'DU_TIEN')")->fetchColumn();
+$anomalyTxCount  = (int)$conn->query("SELECT COUNT(*) FROM payment_transactions WHERE match_status IN ('THIEU_TIEN', 'KHONG_KHOP_MA')")->fetchColumn();
+
+// Dữ liệu Tab Đối soát dòng tiền
+$txFilterStatus = $_GET['tx_status'] ?? '';
+$paymentTxs     = [];
+$pendingQrOrders = [];
+if ($activeTab === 'reconcile') {
+    $tWhere = " WHERE 1=1";
+    $tParams = [];
+    if ($txFilterStatus !== '') {
+        $tWhere .= " AND pt.match_status = ?";
+        $tParams[] = $txFilterStatus;
+    }
+    $txStmt = $conn->prepare("
+        SELECT pt.*, o.order_code AS linked_order_code, o.final_amount AS order_final_amount, o.payment_status AS order_status
+        FROM payment_transactions pt
+        LEFT JOIN orders o ON o.order_id = pt.order_id
+        {$tWhere}
+        ORDER BY pt.tx_id DESC
+        LIMIT 60
+    ");
+    $txStmt->execute($tParams);
+    $paymentTxs = $txStmt->fetchAll();
+
+    $pendingQrOrders = $conn->query("
+        SELECT order_id, order_code, customer_name, final_amount, created_at
+        FROM orders
+        WHERE payment_status = 'Chờ quét VietQR'
+        ORDER BY created_at DESC
+        LIMIT 20
+    ")->fetchAll();
+}
 
 // Cây danh mục dùng cho dropdown thêm/sửa sách (không còn hardcode category_id >= 4)
 $catTree = getCategoriesWithCounts($conn)['tree'];
@@ -358,10 +441,11 @@ require_once __DIR__ . '/header.php';
     <nav class="flex items-center gap-2 border-b border-sand overflow-x-auto no-scrollbar">
         <?php
         $tabs = [
-            'orders' => ['label' => 'Đơn hàng', 'icon' => 'fa-box-open', 'count' => $totalOrders],
-            'books'  => ['label' => 'Kho sách', 'icon' => 'fa-book', 'count' => $totalBooks],
-            'promos' => ['label' => 'Mã giảm giá', 'icon' => 'fa-ticket', 'count' => null],
-            'users'  => ['label' => 'Thành viên', 'icon' => 'fa-users', 'count' => $totalUsers],
+            'orders'    => ['label' => 'Đơn hàng', 'icon' => 'fa-box-open', 'count' => $totalOrders],
+            'reconcile' => ['label' => 'Đối soát dòng tiền', 'icon' => 'fa-money-bill-transfer', 'count' => $totalTxCount],
+            'books'     => ['label' => 'Kho sách', 'icon' => 'fa-book', 'count' => $totalBooks],
+            'promos'    => ['label' => 'Mã giảm giá', 'icon' => 'fa-ticket', 'count' => null],
+            'users'     => ['label' => 'Thành viên', 'icon' => 'fa-users', 'count' => $totalUsers],
         ];
         foreach ($tabs as $tk => $tv):
             $isActive = ($activeTab === $tk);
@@ -481,6 +565,191 @@ require_once __DIR__ . '/header.php';
             </table>
         </div>
     </section>
+    <?php endif; ?>
+
+    <!-- ============================================================ -->
+    <!-- TAB 1B: ĐỐI SOÁT DÒNG TIỀN & WEBHOOK NGÂN HÀNG (SEPAY / CASSO) -->
+    <!-- ============================================================ -->
+    <?php if ($activeTab === 'reconcile'):
+        $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https')) ? 'https' : 'http';
+        $hostHdr = $_SERVER['HTTP_HOST'] ?? 'dubatu-bookstore.onrender.com';
+        $baseDir = rtrim(dirname($_SERVER['SCRIPT_NAME']), '/\\');
+        $webhookEndpoint = $scheme . '://' . $hostHdr . ($baseDir ? $baseDir : '') . '/webhook_payment.php';
+    ?>
+    <section class="space-y-5">
+        <!-- 4 chỉ số kiểm soát dòng tiền -->
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div class="bg-white border border-sand rounded-xl p-4">
+                <div class="text-[11px] text-stone-500">Tổng dòng tiền vào (Webhook)</div>
+                <div class="font-serif-editorial text-xl font-bold text-forest mt-1"><?= formatVND($totalCashIn) ?></div>
+            </div>
+            <div class="bg-white border border-sand rounded-xl p-4">
+                <div class="text-[11px] text-stone-500">Giao dịch khớp tự động</div>
+                <div class="font-serif-editorial text-xl font-bold text-emerald-700 mt-1"><?= number_format($matchedTxCount) ?></div>
+            </div>
+            <div class="bg-white border border-sand rounded-xl p-4">
+                <div class="text-[11px] text-stone-500">Bất thường (Thiếu tiền / Sai mã)</div>
+                <div class="font-serif-editorial text-xl font-bold <?= $anomalyTxCount > 0 ? 'text-rose-700' : 'text-ink' ?> mt-1"><?= number_format($anomalyTxCount) ?></div>
+            </div>
+            <div class="bg-white border border-sand rounded-xl p-4">
+                <div class="text-[11px] text-stone-500">Đơn đang chờ tiền về</div>
+                <div class="font-serif-editorial text-xl font-bold text-amber-700 mt-1"><?= number_format($pendingQrCount) ?></div>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <!-- Cấu hình kết nối SePay / Casso -->
+            <div class="lg:col-span-6 bg-white border border-sand rounded-2xl p-5 space-y-3 text-xs shadow-xs">
+                <h2 class="font-serif-editorial text-base font-bold text-ink flex items-center gap-2">
+                    <i class="fa-solid fa-plug text-forest"></i>
+                    <span>Kết nối Webhook tự động (SePay / Casso)</span>
+                </h2>
+                <p class="text-stone-600 leading-relaxed">
+                    Gắn Endpoint bên dưới vào bảng điều khiển <strong>SePay.vn</strong> hoặc <strong>Casso.vn</strong> liên kết tài khoản MB Bank <strong class="font-mono-code"><?= VIETQR_ACCOUNT_NO ?></strong>. Khi có biến động số dư, hệ thống tự bóc mã <code class="font-mono-code bg-linen px-1.5 py-0.5 rounded">DBTxxxxxx</code>, kiểm tra số tiền và tự đổi trạng thái đơn sang <strong>Đã thanh toán</strong>.
+                </p>
+                <div class="space-y-2 bg-paper border border-sand rounded-xl p-3.5">
+                    <div>
+                        <span class="text-stone-500 block mb-1">Webhook URL (POST JSON):</span>
+                        <div class="flex items-center gap-2">
+                            <code class="font-mono-code text-[11px] text-forest break-all flex-1"><?= htmlspecialchars($webhookEndpoint) ?></code>
+                            <button type="button" onclick="copyTextValue('<?= htmlspecialchars($webhookEndpoint, ENT_QUOTES) ?>', 'Webhook URL')" class="text-stone-500 hover:text-forest shrink-0"><i class="fa-regular fa-copy"></i></button>
+                        </div>
+                    </div>
+                    <div class="pt-2 border-t border-sand/80">
+                        <span class="text-stone-500 block mb-1">Header xác thực (SePay / Casso / Postman):</span>
+                        <code class="font-mono-code text-[11px] text-ink">Authorization: Apikey <?= htmlspecialchars(WEBHOOK_SECRET) ?></code>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Kiểm thử nhận biến động chuyển khoản -->
+            <div class="lg:col-span-6 bg-white border border-sand rounded-2xl p-5 space-y-3 text-xs shadow-xs">
+                <h2 class="font-serif-editorial text-base font-bold text-ink flex items-center gap-2">
+                    <i class="fa-solid fa-flask text-terracotta"></i>
+                    <span>Kiểm thử đối soát dòng tiền (Mô phỏng Webhook)</span>
+                </h2>
+                <form method="POST" class="space-y-3">
+                    <?= csrfField() ?>
+                    <input type="hidden" name="form_type" value="simulate_webhook">
+                    <?php if (!empty($pendingQrOrders)): ?>
+                        <div>
+                            <label class="block text-stone-700 font-semibold mb-1">Chọn nhanh đơn đang chờ VietQR:</label>
+                            <select onchange="fillSimOrder(this)" class="w-full bg-paper border border-[#D4CBB9] rounded-lg px-3 py-2 text-ink">
+                                <option value="">-- Chọn đơn để tự điền số tiền &amp; nội dung --</option>
+                                <?php foreach ($pendingQrOrders as $po): ?>
+                                    <option value="<?= htmlspecialchars($po['order_code']) ?>" data-amount="<?= (int)round($po['final_amount']) ?>">
+                                        #<?= htmlspecialchars($po['order_code']) ?> — <?= htmlspecialchars($po['customer_name']) ?> (<?= formatVND($po['final_amount']) ?>)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                    <?php endif; ?>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-stone-700 font-semibold mb-1">Mã GD ngân hàng (duy nhất)</label>
+                            <input type="text" name="gateway_tx_id" id="simTxId" placeholder="Để trống tự sinh mã MB..." class="w-full bg-paper border border-[#D4CBB9] rounded-lg px-3 py-2 text-ink font-mono-code">
+                        </div>
+                        <div>
+                            <label class="block text-stone-700 font-semibold mb-1">Số tiền chuyển vào (VNĐ) *</label>
+                            <input type="number" name="transfer_amount" id="simAmount" required min="1000" placeholder="VD: 150000" class="w-full bg-paper border border-[#D4CBB9] rounded-lg px-3 py-2 text-ink">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-stone-700 font-semibold mb-1">Nội dung chuyển khoản *</label>
+                        <input type="text" name="transfer_content" id="simContent" required placeholder="VD: THANH TOAN DBT482915" class="w-full bg-paper border border-[#D4CBB9] rounded-lg px-3 py-2 text-ink font-mono-code">
+                    </div>
+                    <button type="submit" class="w-full bg-forest hover:bg-forest-hover text-white font-semibold py-2.5 rounded-lg transition">
+                        Gửi giao dịch vào bộ đối soát tự động
+                    </button>
+                </form>
+            </div>
+        </div>
+
+        <!-- Sổ cái giao dịch dòng tiền (payment_transactions) -->
+        <div class="bg-white border border-sand rounded-2xl p-5 sm:p-6 space-y-4 shadow-xs">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <h2 class="font-serif-editorial text-lg font-bold text-ink">Nhật ký biến động tài khoản &amp; kết quả đối soát</h2>
+                <form method="GET" class="flex items-center gap-2 text-xs">
+                    <input type="hidden" name="tab" value="reconcile">
+                    <select name="tx_status" class="bg-paper border border-[#D4CBB9] rounded-lg px-3 py-1.5 text-ink">
+                        <option value="">Tất cả kết quả</option>
+                        <option value="KHOP_THANH_TOAN" <?= $txFilterStatus === 'KHOP_THANH_TOAN' ? 'selected' : '' ?>>Khớp tự động</option>
+                        <option value="DU_TIEN" <?= $txFilterStatus === 'DU_TIEN' ? 'selected' : '' ?>>Chuyển dư tiền</option>
+                        <option value="THIEU_TIEN" <?= $txFilterStatus === 'THIEU_TIEN' ? 'selected' : '' ?>>Chuyển thiếu tiền</option>
+                        <option value="KHONG_KHOP_MA" <?= $txFilterStatus === 'KHONG_KHOP_MA' ? 'selected' : '' ?>>Không khớp mã đơn</option>
+                    </select>
+                    <button type="submit" class="bg-forest text-white font-semibold px-3.5 py-1.5 rounded-lg">Lọc</button>
+                </form>
+            </div>
+
+            <div class="overflow-x-auto">
+                <table class="w-full text-xs text-left border-collapse">
+                    <thead class="bg-linen/80 text-stone-600 border-y border-sand">
+                        <tr>
+                            <th class="py-3 px-3 font-semibold">Mã GD / Nguồn</th>
+                            <th class="py-3 px-3 font-semibold">Số tiền vào</th>
+                            <th class="py-3 px-3 font-semibold">Nội dung CK &amp; Ghi chú đối soát</th>
+                            <th class="py-3 px-3 font-semibold">Mã đơn</th>
+                            <th class="py-3 px-3 font-semibold">Trạng thái</th>
+                            <th class="py-3 px-3 font-semibold">Xử lý</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-sand/80">
+                        <?php if (empty($paymentTxs)): ?>
+                            <tr><td colspan="6" class="py-10 text-center text-stone-500">Chưa có giao dịch chuyển khoản nào được ghi nhận qua Webhook.</td></tr>
+                        <?php else: foreach ($paymentTxs as $pt):
+                            $rm = getReconcileStatusMeta($pt['match_status']);
+                            $needsManual = in_array($pt['match_status'], ['THIEU_TIEN', 'KHONG_KHOP_MA'], true);
+                        ?>
+                            <tr class="hover:bg-paper/70 align-top">
+                                <td class="py-3 px-3 whitespace-nowrap">
+                                    <div class="font-mono-code font-semibold text-ink"><?= htmlspecialchars($pt['gateway_tx_id']) ?></div>
+                                    <div class="text-[11px] text-stone-400"><?= htmlspecialchars($pt['gateway_name']) ?> · <?= htmlspecialchars(date('d/m/Y H:i', strtotime($pt['transfer_time']))) ?></div>
+                                </td>
+                                <td class="py-3 px-3 whitespace-nowrap font-bold text-forest text-sm">
+                                    +<?= formatVND($pt['transfer_amount']) ?>
+                                </td>
+                                <td class="py-3 px-3 min-w-[240px] space-y-1">
+                                    <div class="font-mono-code text-ink"><?= htmlspecialchars($pt['transfer_content']) ?></div>
+                                    <div class="text-[11px] text-stone-500"><?= htmlspecialchars($pt['note']) ?></div>
+                                </td>
+                                <td class="py-3 px-3 whitespace-nowrap font-mono-code font-semibold text-ink">
+                                    <?= $pt['extracted_order_code'] ? ('#' . htmlspecialchars($pt['extracted_order_code'])) : '—' ?>
+                                </td>
+                                <td class="py-3 px-3 whitespace-nowrap">
+                                    <span class="px-2.5 py-1 rounded-full border text-[11px] font-semibold <?= $rm['bg'] ?>">
+                                        <?= htmlspecialchars($rm['label']) ?>
+                                    </span>
+                                </td>
+                                <td class="py-3 px-3 whitespace-nowrap">
+                                    <?php if ($needsManual): ?>
+                                        <form method="POST" class="flex items-center gap-1.5">
+                                            <?= csrfField() ?>
+                                            <input type="hidden" name="form_type" value="manual_reconcile_tx">
+                                            <input type="hidden" name="tx_id" value="<?= (int)$pt['tx_id'] ?>">
+                                            <input type="text" name="target_order_code" value="<?= htmlspecialchars($pt['extracted_order_code'] ?? '') ?>" placeholder="DBTxxxxxx" required class="w-24 bg-paper border border-[#D4CBB9] rounded px-2 py-1 font-mono-code text-[11px] uppercase">
+                                            <button type="submit" class="bg-forest text-white px-2.5 py-1 rounded font-semibold text-[11px]">Khớp đơn</button>
+                                        </form>
+                                    <?php else: ?>
+                                        <span class="text-[11px] text-stone-400">Đã xử lý</span>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <script>
+        function fillSimOrder(sel) {
+            const opt = sel.options[sel.selectedIndex];
+            if (!opt || !opt.value) return;
+            document.getElementById('simAmount').value = opt.dataset.amount || '';
+            document.getElementById('simContent').value = 'THANH TOAN ' + opt.value;
+        }
+    </script>
     <?php endif; ?>
 
     <!-- ============================================================ -->

@@ -70,6 +70,7 @@ define('VIETQR_BANK_ID', $envGet(['VIETQR_BANK_ID'], 'MB'));
 define('VIETQR_BANK_NAME', $envGet(['VIETQR_BANK_NAME'], 'MB Bank (Ngân hàng Quân Đội)'));
 define('VIETQR_ACCOUNT_NO', $envGet(['VIETQR_ACCOUNT_NO'], '1205407868'));
 define('VIETQR_ACCOUNT_NAME', $envGet(['VIETQR_ACCOUNT_NAME'], 'NGUYEN THI ANH THU'));
+define('WEBHOOK_SECRET', $envGet(['WEBHOOK_SECRET'], 'DUBATU-WEBHOOK-2026'));
 
 try {
     $dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
@@ -89,8 +90,8 @@ try {
     }
     $conn = new PDO($dsn, $username, $password, $pdoOptions);
 
-    // Chỉ kiểm tra tạo bảng user_cart 1 lần mỗi phiên để tránh chạy DDL trên mọi request
-    if (empty($_SESSION['_user_cart_table_checked'])) {
+    // Chỉ kiểm tra tạo bảng mở rộng 1 lần mỗi phiên để tránh chạy DDL trên mọi request
+    if (empty($_SESSION['_dubatu_schema_v2_checked'])) {
         $conn->exec("
             CREATE TABLE IF NOT EXISTS user_cart (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -102,7 +103,27 @@ try {
                 UNIQUE KEY uq_user_book (user_id, book_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         ");
-        $_SESSION['_user_cart_table_checked'] = true;
+        $conn->exec("
+            CREATE TABLE IF NOT EXISTS payment_transactions (
+                tx_id INT AUTO_INCREMENT PRIMARY KEY,
+                gateway_tx_id VARCHAR(100) NOT NULL,
+                gateway_name VARCHAR(50) NOT NULL DEFAULT 'SEPAY',
+                order_id INT DEFAULT NULL,
+                extracted_order_code VARCHAR(30) DEFAULT NULL,
+                transfer_amount DECIMAL(18,0) NOT NULL,
+                transfer_content VARCHAR(500) NOT NULL,
+                bank_account VARCHAR(50) DEFAULT '',
+                transfer_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                match_status VARCHAR(40) NOT NULL,
+                note VARCHAR(300) DEFAULT '',
+                raw_payload TEXT DEFAULT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_gateway_tx_id (gateway_tx_id),
+                KEY idx_ptx_order_id (order_id),
+                KEY idx_ptx_match_status (match_status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        ");
+        $_SESSION['_dubatu_schema_v2_checked'] = true;
     }
 } catch (PDOException $e) {
     die("Lỗi kết nối cơ sở dữ liệu: " . htmlspecialchars($e->getMessage()));
@@ -216,6 +237,142 @@ function getOrderStatusMeta(string $status) {
             return ['bg-rose-50 text-rose-700 border-rose-200', 'dot' => 'bg-rose-500', 'icon' => 'fa-ban'];
         default:
             return ['bg-stone-100 text-stone-700 border-stone-200', 'dot' => 'bg-stone-400', 'icon' => 'fa-clock'];
+    }
+}
+
+function getReconcileStatusMeta(string $matchStatus) {
+    switch ($matchStatus) {
+        case 'KHOP_THANH_TOAN':
+            return ['label' => 'Khớp tự động', 'bg' => 'bg-emerald-50 text-emerald-800 border-emerald-200'];
+        case 'DU_TIEN':
+            return ['label' => 'Chuyển dư tiền', 'bg' => 'bg-sky-50 text-sky-800 border-sky-200'];
+        case 'THIEU_TIEN':
+            return ['label' => 'Chuyển thiếu tiền', 'bg' => 'bg-amber-50 text-amber-800 border-amber-200'];
+        case 'KHONG_KHOP_MA':
+            return ['label' => 'Không khớp mã đơn', 'bg' => 'bg-rose-50 text-rose-700 border-rose-200'];
+        case 'DA_THANH_TOAN_TRUOC':
+            return ['label' => 'Đơn đã xử lý trước', 'bg' => 'bg-stone-100 text-stone-700 border-stone-200'];
+        default:
+            return ['label' => $matchStatus, 'bg' => 'bg-stone-100 text-stone-700 border-stone-200'];
+    }
+}
+
+// Đối soát giao dịch chuyển khoản vào tài khoản MB Bank (lũy đẳng theo gateway_tx_id — BR-07)
+function reconcileIncomingTransfer(PDO $conn, array $tx) {
+    $gatewayTxId = trim((string)($tx['gateway_tx_id'] ?? ''));
+    $gatewayName = strtoupper(trim((string)($tx['gateway_name'] ?? 'SEPAY')));
+    $amount      = (float)($tx['transfer_amount'] ?? 0);
+    $content     = trim((string)($tx['transfer_content'] ?? ''));
+    $bankAccount = trim((string)($tx['bank_account'] ?? VIETQR_ACCOUNT_NO));
+    $txTime      = trim((string)($tx['transfer_time'] ?? date('Y-m-d H:i:s')));
+    $rawPayload  = isset($tx['raw_payload']) ? (string)$tx['raw_payload'] : json_encode($tx, JSON_UNESCAPED_UNICODE);
+
+    if ($gatewayTxId === '' || $amount <= 0) {
+        return ['ok' => false, 'code' => 400, 'message' => 'Thiếu mã giao dịch ngân hàng (gateway_tx_id) hoặc số tiền không hợp lệ.'];
+    }
+
+    // Chuẩn hóa thời gian giao dịch về Y-m-d H:i:s
+    $ts = strtotime($txTime);
+    $formattedTime = $ts ? date('Y-m-d H:i:s', $ts) : date('Y-m-d H:i:s');
+
+    $conn->beginTransaction();
+    try {
+        // 1. Kiểm tra tính lũy đẳng (idempotency): mỗi mã giao dịch ngân hàng chỉ đối soát duy nhất 1 lần
+        $dupStmt = $conn->prepare("SELECT tx_id, order_id, extracted_order_code, match_status FROM payment_transactions WHERE gateway_tx_id = ? LIMIT 1");
+        $dupStmt->execute([$gatewayTxId]);
+        if ($existing = $dupStmt->fetch()) {
+            $conn->rollBack();
+            return [
+                'ok'           => true,
+                'duplicate'    => true,
+                'tx_id'        => (int)$existing['tx_id'],
+                'order_code'   => $existing['extracted_order_code'],
+                'match_status' => 'TRUNG_GIAO_DICH',
+                'message'      => "Giao dịch {$gatewayTxId} đã được ghi nhận trước đó (bỏ qua xử lý trùng)."
+            ];
+        }
+
+        // 2. Bóc tách mã đơn hàng định dạng DBT + 6 chữ số từ nội dung chuyển khoản
+        $extractedCode = null;
+        if (preg_match('/\b(DBT\d{6})\b/i', $content, $m)) {
+            $extractedCode = strtoupper($m[1]);
+        }
+
+        $orderId     = null;
+        $matchStatus = 'KHONG_KHOP_MA';
+        $note        = 'Không tìm thấy mã đơn hàng hợp lệ (DBTxxxxxx) trong nội dung chuyển khoản.';
+        $orderUpdated = false;
+
+        if ($extractedCode !== null) {
+            $ordStmt = $conn->prepare("SELECT order_id, order_code, final_amount, payment_status FROM orders WHERE order_code = ? FOR UPDATE");
+            $ordStmt->execute([$extractedCode]);
+            $order = $ordStmt->fetch();
+
+            if (!$order) {
+                $matchStatus = 'KHONG_KHOP_MA';
+                $note = "Mã {$extractedCode} trong nội dung chuyển khoản không tồn tại trong bảng orders.";
+            } else {
+                $orderId    = (int)$order['order_id'];
+                $expected   = (float)$order['final_amount'];
+                $curStatus  = $order['payment_status'];
+
+                if (in_array($curStatus, ['Đã thanh toán', 'Đang giao', 'Hoàn tất', 'Đã hủy'], true)) {
+                    $matchStatus = 'DA_THANH_TOAN_TRUOC';
+                    $note = "Đơn #{$extractedCode} đã ở trạng thái '{$curStatus}', không cập nhật lại.";
+                } elseif ($amount < $expected) {
+                    $matchStatus = 'THIEU_TIEN';
+                    $shortfall = $expected - $amount;
+                    $note = "Chuyển thiếu " . formatVND($shortfall) . " (nhận " . formatVND($amount) . " / cần " . formatVND($expected) . ").";
+                } elseif ($amount > $expected) {
+                    $conn->prepare("UPDATE orders SET payment_status = 'Đã thanh toán' WHERE order_id = ?")->execute([$orderId]);
+                    $orderUpdated = true;
+                    $matchStatus  = 'DU_TIEN';
+                    $surplus      = $amount - $expected;
+                    $note = "Đã tự động xác nhận thanh toán đơn #{$extractedCode}; khách chuyển dư " . formatVND($surplus) . " cần kiểm tra hoàn tiền.";
+                } else {
+                    $conn->prepare("UPDATE orders SET payment_status = 'Đã thanh toán' WHERE order_id = ?")->execute([$orderId]);
+                    $orderUpdated = true;
+                    $matchStatus  = 'KHOP_THANH_TOAN';
+                    $note = "Khớp chính xác mã đơn #{$extractedCode} và số tiền " . formatVND($expected) . ".";
+                }
+            }
+        }
+
+        // 3. Ghi nhật ký dòng tiền vào payment_transactions
+        $ins = $conn->prepare("
+            INSERT INTO payment_transactions
+                (gateway_tx_id, gateway_name, order_id, extracted_order_code, transfer_amount, transfer_content, bank_account, transfer_time, match_status, note, raw_payload)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ");
+        $ins->execute([
+            $gatewayTxId,
+            $gatewayName,
+            $orderId,
+            $extractedCode,
+            $amount,
+            $content,
+            $bankAccount,
+            $formattedTime,
+            $matchStatus,
+            $note,
+            $rawPayload
+        ]);
+        $txId = (int)$conn->lastInsertId();
+
+        $conn->commit();
+        return [
+            'ok'            => true,
+            'duplicate'     => false,
+            'tx_id'         => $txId,
+            'order_id'      => $orderId,
+            'order_code'    => $extractedCode,
+            'order_updated' => $orderUpdated,
+            'match_status'  => $matchStatus,
+            'message'       => $note
+        ];
+    } catch (Exception $e) {
+        if ($conn->inTransaction()) $conn->rollBack();
+        return ['ok' => false, 'code' => 500, 'message' => 'Lỗi đối soát giao dịch: ' . $e->getMessage()];
     }
 }
 
