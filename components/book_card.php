@@ -1,6 +1,10 @@
 <?php
-// File: components/book_card.php — Thẻ sách chuẩn nhà sách (tỷ lệ bìa đứng, thêm nhanh vào giỏ)
-// Yêu cầu biến $b (mảng dữ liệu 1 cuốn sách có category_name optional)
+// =============================================================================
+// File: components/book_card.php
+// Vai trò: Component hiển thị thẻ sản phẩm (bìa đứng 2:3, % giảm giá, SVG fallback,
+//          nút thêm nhanh vào giỏ hàng qua AJAX).
+// Đầu vào: Mảng $b (1 dòng sách từ bảng books, tùy chọn category_name).
+// =============================================================================
 
 $discountPercent = calcDiscountPercent($b['price'] ?? 0, $b['discount_price'] ?? 0);
 $isOutOfStock    = ((int)($b['stock'] ?? 0) <= 0);

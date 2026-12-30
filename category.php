@@ -1,5 +1,10 @@
 <?php
-// File: category.php — Danh mục, tìm kiếm, bộ lọc đa tiêu chí & sắp xếp
+// =============================================================================
+// File: category.php
+// Vai trò: Danh mục 2 cấp, tìm kiếm 4 cột (tên/tác giả/ISBN/NXB), lọc giá/bìa,
+//          sắp xếp 5 tiêu chí (whitelist chống SQLi cho ORDER BY) & phân trang.
+// Ánh xạ báo cáo: FR-01, NFR-02.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 $slug        = trim($_GET['slug'] ?? '');

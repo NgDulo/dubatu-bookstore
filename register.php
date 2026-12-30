@@ -1,5 +1,10 @@
 <?php
-// File: register.php — Đăng ký tài khoản thành viên DUBATU
+// =============================================================================
+// File: register.php
+// Vai trò: Đăng ký tài khoản Độc giả (validate regex/email/SĐT, băm bcrypt,
+//          chặn trùng username/email & đổi Session ID chống Session Fixation).
+// Ánh xạ báo cáo: FR-08, NFR-02.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 if (isLoggedIn()) {

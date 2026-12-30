@@ -1,3 +1,7 @@
+# =============================================================================
+# Docker Compose — Stack Deploy DUBATU Bookstore (Production-ready: Web + MariaDB)
+# Không kèm công cụ dev (phpMyAdmin) để gọn nhẹ & bảo mật khi triển khai VPS/Server.
+# =============================================================================
 services:
   db:
     image: mariadb:10.11
@@ -9,8 +13,6 @@ services:
       MARIADB_DATABASE: ${DB_NAME:-bookstoredb}
       MARIADB_USER: ${DB_USER:-dubatu}
       MARIADB_PASSWORD: ${DB_PASS:-dubatu_secret_2026}
-    ports:
-      - "${DB_HOST_PORT:-3307}:3306"
     volumes:
       - dubatu_mysql_data:/var/lib/mysql
       - ./database/bookstoredb_deploy.sql:/docker-entrypoint-initdb.d/01-bookstoredb.sql:ro
@@ -41,24 +43,12 @@ services:
       DB_SSL: "0"
       PARTNER_API_KEY: ${PARTNER_API_KEY:-DUBATU-PARTNER-2026}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-DUBATU-WEBHOOK-2026}
-      VIETQR_BANK_ID: ${VIETQR_BANK_ID:-MB}
-      VIETQR_BANK_NAME: ${VIETQR_BANK_NAME:-MB Bank (Ngân hàng Quân Đội)}
-      VIETQR_ACCOUNT_NO: ${VIETQR_ACCOUNT_NO:-1205407868}
-      VIETQR_ACCOUNT_NAME: ${VIETQR_ACCOUNT_NAME:-NGUYEN THI ANH THU}
-
-  phpmyadmin:
-    image: phpmyadmin:5-apache
-    container_name: dubatu_pma
-    restart: unless-stopped
-    depends_on:
-      db:
-        condition: service_healthy
-    ports:
-      - "${PMA_PORT:-8081}:80"
-    environment:
-      PMA_HOST: db
-      PMA_PORT: 3306
-      UPLOAD_LIMIT: 32M
+      PAYMENT_BANK_ID: ${PAYMENT_BANK_ID:-VCB}
+      PAYMENT_BANK_NAME: ${PAYMENT_BANK_NAME:-Vietcombank (Ngân hàng TMCP Ngoại Thương VN)}
+      PAYMENT_ACCOUNT_NO: ${PAYMENT_ACCOUNT_NO:-1042773894}
+      PAYMENT_ACCOUNT_NAME: ${PAYMENT_ACCOUNT_NAME:-LE ANH TU}
+      BANK_SYNC_API_URL: ${BANK_SYNC_API_URL:-}
+      BANK_SYNC_API_TOKEN: ${BANK_SYNC_API_TOKEN:-}
 
 volumes:
   dubatu_mysql_data:

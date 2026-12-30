@@ -23,3 +23,15 @@ services:
         value: "DUBATU-PARTNER-2026"
       - key: WEBHOOK_SECRET
         value: "DUBATU-WEBHOOK-2026"
+      - key: PAYMENT_BANK_ID
+        value: "VCB"
+      - key: PAYMENT_BANK_NAME
+        value: "Vietcombank (Ngân hàng TMCP Ngoại Thương VN)"
+      - key: PAYMENT_ACCOUNT_NO
+        value: "1042773894"
+      - key: PAYMENT_ACCOUNT_NAME
+        value: "LE ANH TU"
+      - key: BANK_SYNC_API_URL
+        sync: false
+      - key: BANK_SYNC_API_TOKEN
+        sync: false

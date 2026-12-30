@@ -1,5 +1,13 @@
 <?php
-// File: api.php — REST API JSON cho ứng dụng đối tác (Luồng tích hợp L04)
+// =============================================================================
+// File: api.php
+// Vai trò: REST API JSON phục vụ ứng dụng đối tác / Mobile App.
+// Gồm 3 endpoint:
+//   1) GET  api.php?action=init         : Danh mục, 140 sách (kèm URL QR) & voucher (KHÔNG lộ đơn hàng).
+//   2) POST api.php?action=check_promo  : Kiểm tra điều kiện & tính tiền giảm (evaluatePromotion).
+//   3) POST api.php?action=create_order : Tạo đơn nguyên tử ACID (yêu cầu X-Api-Key), trả URL QR SVG nội bộ.
+// Ánh xạ báo cáo: FR-11, BR-01..BR-05, NFR-01, NFR-02, NFR-04.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 header("Access-Control-Allow-Origin: *");
@@ -19,19 +27,6 @@ function sendJson($statusCode, $payload) {
     http_response_code($statusCode);
     echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
-}
-
-function getRequestHeader($name) {
-    $target = strtolower($name);
-    if (function_exists('getallheaders')) {
-        foreach (getallheaders() as $k => $v) {
-            if (strtolower($k) === $target) {
-                return trim($v);
-            }
-        }
-    }
-    $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
-    return isset($_SERVER[$serverKey]) ? trim($_SERVER[$serverKey]) : '';
 }
 
 $action = $_GET['action'] ?? '';
@@ -55,7 +50,7 @@ if ($action === 'init' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         ")->fetchAll();
 
         foreach ($books as &$b) {
-            $b['qr_info_url'] = buildBookQrUrl($b);
+            $b['qr_info_url'] = buildAbsoluteAppUrl(buildBookQrUrl($b));
         }
         unset($b);
 
@@ -92,37 +87,12 @@ if ($action === 'check_promo' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         sendJson(400, ["status" => "error", "message" => "Vui lòng truyền mã khuyến mãi và tổng tiền hợp lệ."]);
     }
 
-    $stmt = $conn->prepare("
-        SELECT * FROM promotions
-        WHERE promo_code = ? AND is_active = 1 AND end_date >= CURDATE()
-        LIMIT 1
-    ");
-    $stmt->execute([$code]);
-    $promo = $stmt->fetch();
-
-    if (!$promo) {
-        sendJson(422, ["status" => "error", "message" => "Mã khuyến mãi không tồn tại hoặc đã hết hạn."]);
+    // Đánh giá voucher bằng hàm tập trung evaluatePromotion() (BR-02, BR-03)
+    $check = evaluatePromotion($conn, $code, $orderTotal, $phone, null);
+    if (!$check['ok']) {
+        sendJson($check['code'], ["status" => "error", "message" => $check['message']]);
     }
-
-    if (!empty($promo['first_order_only']) && $phone !== '') {
-        $chk = $conn->prepare("SELECT COUNT(*) FROM orders WHERE customer_phone = ? AND payment_status != 'Đã hủy'");
-        $chk->execute([$phone]);
-        if ((int)$chk->fetchColumn() > 0) {
-            sendJson(422, ["status" => "error", "message" => "Mã {$code} chỉ áp dụng cho người mua lần đầu."]);
-        }
-    }
-
-    if ($orderTotal < floatval($promo['min_order_value'])) {
-        sendJson(422, [
-            "status"  => "error",
-            "message" => "Đơn hàng cần tối thiểu " . formatVND($promo['min_order_value']) . " để dùng mã {$code}."
-        ]);
-    }
-
-    $discount = round($orderTotal * ($promo['discount_percent'] / 100));
-    if ($discount > floatval($promo['max_discount'])) {
-        $discount = floatval($promo['max_discount']);
-    }
+    $promo = $check['promo'];
 
     sendJson(200, [
         "status"          => "success",
@@ -134,9 +104,9 @@ if ($action === 'check_promo' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             "min_order_value"  => (float)$promo['min_order_value'],
             "first_order_only" => (int)$promo['first_order_only']
         ],
-        "discount_amount" => $discount,
-        "final_amount"    => max(0, $orderTotal - $discount),
-        "message"         => "Áp dụng thành công mã {$code} (-" . formatVND($discount) . ")"
+        "discount_amount" => $check['discount'],
+        "final_amount"    => $check['final'],
+        "message"         => $check['message']
     ]);
 }
 
@@ -144,9 +114,9 @@ if ($action === 'check_promo' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 // 3. POST api.php?action=create_order — Tạo đơn trong Transaction & VietQR
 // =========================================================================
 if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    // Kiểm tra API Key của ứng dụng đối tác
-    $apiKey = getRequestHeader('X-Api-Key');
-    if ($apiKey !== PARTNER_API_KEY) {
+    // Kiểm tra API Key của ứng dụng đối tác (dùng hàm dùng chung getHttpHeader + hash_equals)
+    $apiKey = getHttpHeader('X-Api-Key');
+    if ($apiKey === '' || !hash_equals(PARTNER_API_KEY, $apiKey)) {
         sendJson(401, ["status" => "error", "message" => "Thiếu hoặc sai khóa xác thực X-Api-Key."]);
     }
 
@@ -158,7 +128,7 @@ if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $customerName    = trim($data['customer_name'] ?? '');
     $customerPhone   = trim($data['customer_phone'] ?? '');
     $customerAddress = trim($data['customer_address'] ?? '');
-    $paymentMethod   = strtoupper(trim($data['payment_method'] ?? 'VIETQR'));
+    $paymentMethod   = strtoupper(trim($data['payment_method'] ?? 'BANK_QR'));
     $promoCode       = strtoupper(trim($data['promo_code'] ?? ''));
     $rawItems        = $data['items'] ?? [];
 
@@ -166,8 +136,8 @@ if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         sendJson(400, ["status" => "error", "message" => "Vui lòng nhập đầy đủ thông tin giao hàng và danh sách sách."]);
     }
 
-    if (!in_array($paymentMethod, ['VIETQR', 'COD'], true)) {
-        sendJson(400, ["status" => "error", "message" => "Phương thức thanh toán chỉ hỗ trợ VIETQR hoặc COD."]);
+    if (!in_array($paymentMethod, ['BANK_QR', 'VIETQR', 'COD'], true)) {
+        sendJson(400, ["status" => "error", "message" => "Phương thức thanh toán chỉ hỗ trợ BANK_QR hoặc COD."]);
     }
 
     // Gom nhóm số lượng theo book_id và sắp xếp tăng dần để tránh deadlock khi khóa dòng
@@ -216,68 +186,31 @@ if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             ];
         }
 
-        // 2. Xác thực và tính lại Voucher phía máy chủ
+        // 2. Xác thực và tính lại Voucher phía máy chủ (BR-02, BR-03)
         $discountAmount = 0;
         $appliedCode    = null;
 
         if ($promoCode !== '') {
-            $promoStmt = $conn->prepare("
-                SELECT * FROM promotions
-                WHERE promo_code = ? AND is_active = 1 AND end_date >= CURDATE()
-                LIMIT 1
-            ");
-            $promoStmt->execute([$promoCode]);
-            $promo = $promoStmt->fetch();
-
-            if (!$promo) {
+            $promoCheck = evaluatePromotion($conn, $promoCode, (float)$totalAmount, $customerPhone, null);
+            if (!$promoCheck['ok']) {
                 $conn->rollBack();
-                sendJson(422, ["status" => "error", "message" => "Mã giảm giá {$promoCode} không hợp lệ hoặc đã hết hạn."]);
+                sendJson($promoCheck['code'], ["status" => "error", "message" => $promoCheck['message']]);
             }
-
-            if (!empty($promo['first_order_only'])) {
-                $chkStmt = $conn->prepare("SELECT COUNT(*) FROM orders WHERE customer_phone = ? AND payment_status != 'Đã hủy'");
-                $chkStmt->execute([$customerPhone]);
-                if ((int)$chkStmt->fetchColumn() > 0) {
-                    $conn->rollBack();
-                    sendJson(422, ["status" => "error", "message" => "Mã {$promoCode} chỉ áp dụng cho đơn hàng đầu tiên."]);
-                }
-            }
-
-            if ($totalAmount < (float)$promo['min_order_value']) {
-                $conn->rollBack();
-                sendJson(422, [
-                    "status"  => "error",
-                    "message" => "Đơn hàng cần tối thiểu " . formatVND($promo['min_order_value']) . " để dùng mã {$promoCode}."
-                ]);
-            }
-
-            $discountAmount = round($totalAmount * ($promo['discount_percent'] / 100));
-            if ($discountAmount > (float)$promo['max_discount']) {
-                $discountAmount = (float)$promo['max_discount'];
-            }
-            $appliedCode = $promo['promo_code'];
+            $discountAmount = $promoCheck['discount'];
+            $appliedCode    = $promoCheck['promo']['promo_code'];
         }
 
         $finalAmount = max(0, $totalAmount - $discountAmount);
 
-        // 3. Sinh mã đơn duy nhất DBT + 6 chữ số (R6)
-        $orderCode = '';
-        $checkCodeStmt = $conn->prepare("SELECT 1 FROM orders WHERE order_code = ? LIMIT 1");
-        for ($attempt = 0; $attempt < 10; $attempt++) {
-            $candidate = "DBT" . str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
-            $checkCodeStmt->execute([$candidate]);
-            if (!$checkCodeStmt->fetch()) {
-                $orderCode = $candidate;
-                break;
-            }
-        }
-        if ($orderCode === '') {
-            throw new Exception("Không thể sinh mã đơn hàng duy nhất.");
-        }
+        // 3. Sinh mã đơn duy nhất DBT + 6 chữ số (BR-05)
+        $orderCode = generateUniqueOrderCode($conn);
 
-        // 4. Dựng URL VietQR bằng hàm dùng chung (MB Bank - 1205407868 - NGUYEN THI ANH THU)
-        $vietqrUrl     = ($paymentMethod === 'VIETQR') ? buildVietQrUrl($finalAmount, $orderCode) : null;
-        $paymentStatus = ($paymentMethod === 'VIETQR') ? 'Chờ quét VietQR' : 'Thanh toán COD';
+        // 4. Tự sinh URL ảnh QR SVG nội bộ & chuỗi EMVCo/NAPAS 247 (KHÔNG gọi bên thứ 3)
+        $isQrMethod    = in_array($paymentMethod, ['BANK_QR', 'VIETQR'], true);
+        $vietqrUrl     = $isQrMethod ? buildVietQrUrl($finalAmount, $orderCode) : null;
+        $qrFullUrl     = ($vietqrUrl !== null) ? buildAbsoluteAppUrl($vietqrUrl) : null;
+        $qrPayload     = $isQrMethod ? buildLocalQrPayload($finalAmount, $orderCode) : null;
+        $paymentStatus = $isQrMethod ? 'Chờ thanh toán QR' : 'Thanh toán COD';
 
         // 5. Lưu orders, order_items và cập nhật tồn kho + lượt bán
         $insertOrder = $conn->prepare("
@@ -313,9 +246,13 @@ if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             "final_amount"    => $finalAmount,
             "payment_method"  => $paymentMethod,
             "payment_status"  => $paymentStatus,
-            "vietqr_url"      => $vietqrUrl,
-            "bank_info"       => ($paymentMethod === 'VIETQR') ? [
+            "qr_mode"         => $isQrMethod ? "SELF_HOSTED_EMV_NAPAS" : null,
+            "qr_url"          => $qrFullUrl,
+            "vietqr_url"      => $qrFullUrl,
+            "qr_payload"      => $qrPayload,
+            "bank_info"       => $isQrMethod ? [
                 "bank"         => VIETQR_BANK_NAME,
+                "bank_bin"     => LocalQr::resolveBankBin(VIETQR_BANK_ID),
                 "account_no"   => VIETQR_ACCOUNT_NO,
                 "account_name" => VIETQR_ACCOUNT_NAME,
                 "content"      => "THANH TOAN " . $orderCode

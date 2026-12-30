@@ -1,5 +1,10 @@
 <?php
-// File: index.php — Trang chủ Nhà Sách DUBATU
+// =============================================================================
+// File: index.php
+// Vai trò: Trang chủ cửa hàng DUBATU (Hero Top 3 bán chạy, Danh mục động,
+//          Top 10 bán chạy, Kho mã giảm giá, Tab tủ sách, Ấn bản mới).
+// Ánh xạ báo cáo: FR-01.
+// =============================================================================
 $pageTitle = 'Trang chủ';
 require_once __DIR__ . '/header.php';
 
@@ -84,7 +89,7 @@ $promos = $conn->query("
                 </h1>
 
                 <p class="text-sm sm:text-base text-stone-600 leading-relaxed max-w-xl">
-                    Khám phá hơn <strong class="text-ink"><?= number_format($totalCatalogBooks) ?> đầu sách &amp; văn phòng phẩm</strong> từ các nhà xuất bản uy tín. Đặt mua tiện lợi với giỏ hàng chọn lọc, ưu đãi thành viên và thanh toán VietQR NAPAS nhanh gọn, minh bạch.
+                    Khám phá hơn <strong class="text-ink"><?= number_format($totalCatalogBooks) ?> đầu sách &amp; văn phòng phẩm</strong> từ các nhà xuất bản uy tín. Đặt mua tiện lợi với giỏ hàng chọn lọc, ưu đãi thành viên và thanh toán QR nhanh gọn, minh bạch.
                 </p>
 
                 <div class="flex flex-wrap items-center gap-3 pt-1">
@@ -111,7 +116,7 @@ $promos = $conn->query("
                         <div class="text-[11px] sm:text-xs text-stone-500 mt-0.5">Chủ đề tuyển chọn</div>
                     </div>
                     <div>
-                        <div class="font-serif-editorial text-xl sm:text-2xl font-bold text-terracotta">VietQR</div>
+                        <div class="font-serif-editorial text-xl sm:text-2xl font-bold text-terracotta">QR</div>
                         <div class="text-[11px] sm:text-xs text-stone-500 mt-0.5">Thanh toán tức thì</div>
                     </div>
                 </div>
@@ -244,7 +249,7 @@ $promos = $conn->query("
             <div>
                 <span class="text-[11px] font-semibold uppercase tracking-[0.14em] text-forest">Ưu đãi thanh toán</span>
                 <h2 class="font-serif-editorial text-2xl font-bold text-ink mt-0.5">Kho mã giảm giá DUBATU</h2>
-                <p class="text-xs sm:text-sm text-stone-600 mt-1">Áp dụng trực tiếp tại giỏ hàng khi đặt mua sách bằng VietQR hoặc COD.</p>
+                <p class="text-xs sm:text-sm text-stone-600 mt-1">Áp dụng trực tiếp tại giỏ hàng khi đặt mua sách bằng Chuyển khoản QR hoặc COD.</p>
             </div>
             <a href="cart.php" class="text-xs sm:text-sm font-semibold text-forest hover:underline shrink-0">
                 Đi tới giỏ hàng <i class="fa-solid fa-arrow-right text-[11px] ml-1"></i>
@@ -392,8 +397,8 @@ $promos = $conn->query("
                 <i class="fa-solid fa-building-columns"></i>
             </div>
             <div>
-                <h4 class="font-semibold text-sm text-ink">VietQR NAPAS 24/7</h4>
-                <p class="text-xs text-stone-500 mt-1 leading-relaxed">Tự động điền đúng số tiền &amp; mã đơn hàng, hoặc thanh toán COD tại nhà.</p>
+                <h4 class="font-semibold text-sm text-ink">Chuyển khoản QR 24/7</h4>
+                <p class="text-xs text-stone-500 mt-1 leading-relaxed">Điền sẵn đúng số tiền &amp; mã đơn hàng, hoặc thanh toán COD tại nhà.</p>
             </div>
         </div>
         <div class="bg-white border border-sand rounded-xl p-5 flex items-start gap-3.5">

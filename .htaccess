@@ -14,5 +14,6 @@ Options -Indexes
 
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteRule ^(config|database|components)/ - [F,L]
+    # Chặn truy cập trực tiếp vào các thư mục nội bộ (có dấu '/' cuối để KHÔNG chặn admin.php / admin_login.php)
+    RewriteRule ^(config|database|components|lib|admin)/ - [F,L]
 </IfModule>

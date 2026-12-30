@@ -1,5 +1,10 @@
 <?php
-// File: book-detail.php — Chi tiết sản phẩm kèm mã QR định danh ISBN (FR-05)
+// =============================================================================
+// File: book-detail.php
+// Vai trò: Trang chi tiết sản phẩm (bìa 2:3, giá/tiết kiệm, tồn kho, thông số XB,
+//          sách cùng chuyên mục & form Thêm vào giỏ / Mua ngay có CSRF).
+// Ánh xạ báo cáo: FR-02.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 $bookId = isset($_GET['id']) ? intval($_GET['id']) : 0;
@@ -204,7 +209,7 @@ $relatedBooks = $relatedStmt->fetchAll();
                         <button type="submit" name="action" value="buy_now" <?= $isOutOfStock ? 'disabled' : '' ?>
                                 class="py-3 px-5 rounded-xl bg-terracotta hover:bg-terracotta-hover text-white font-semibold text-sm inline-flex items-center justify-center gap-2 transition shadow-sm disabled:opacity-40 disabled:cursor-not-allowed">
                             <i class="fa-solid fa-bolt"></i>
-                            <span>Mua ngay · Thanh toán VietQR</span>
+                            <span>Mua ngay · Thanh toán QR</span>
                         </button>
                     </div>
                 </form>

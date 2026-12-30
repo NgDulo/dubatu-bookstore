@@ -1,5 +1,10 @@
 <?php
-// File: orders.php — Tra cứu & lịch sử đơn hàng (hiển thị chi tiết sách, modal VietQR & hủy đơn hoàn kho)
+// =============================================================================
+// File: orders.php
+// Vai trò: Tra cứu & lịch sử đơn hàng của KHÁCH HÀNG (xem chi tiết sách,
+//          mở lại mã QR chuyển khoản, tự hủy đơn chờ thanh toán hoàn tồn kho).
+// Ánh xạ báo cáo: FR-07, BR-06 (hoàn kho + ghi nhận hoàn tiền), NFR-04 (riêng tư).
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 $user        = currentUser();
@@ -24,7 +29,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cance
                 throw new Exception("Không tìm thấy đơn hàng yêu cầu.");
             }
 
-            // Kiểm tra quyền sở hữu đơn hàng (NFR-06)
+            // Kiểm tra quyền sở hữu đơn hàng (NFR-04: chỉ chủ đơn mới được hủy)
             $isOwner = isAdmin();
             if (!$isOwner && $user) {
                 if ((int)$ord['user_id'] === (int)$user['user_id'] || (!empty($user['phone']) && $ord['customer_phone'] === $user['phone'])) {
@@ -40,14 +45,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cance
                 throw new Exception("Bạn không có quyền thao tác trên đơn hàng này.");
             }
 
-            if (!in_array($ord['payment_status'], ['Chờ quét VietQR', 'Thanh toán COD'], true)) {
-                throw new Exception("Chỉ có thể hủy đơn khi đơn chưa được xác nhận thanh toán hoặc chưa bàn giao vận chuyển.");
+            if (!in_array($ord['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu', 'Thanh toán COD'], true)) {
+                throw new Exception("Chỉ có thể hủy đơn khi đơn chưa được xác nhận thanh toán đủ hoặc chưa bàn giao vận chuyển.");
             }
 
-            $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy' WHERE order_id = ?")->execute([$cancelOrderId]);
+            $paidBeforeCancel = (float)($ord['paid_amount'] ?? 0);
+            if ($paidBeforeCancel > 0) {
+                $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy', overpaid_amount = ?, refund_status = 'CHO_HOAN_TIEN' WHERE order_id = ?")
+                     ->execute([$paidBeforeCancel, $cancelOrderId]);
+            } else {
+                $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy' WHERE order_id = ?")->execute([$cancelOrderId]);
+            }
             restoreOrderStock($conn, $cancelOrderId);
             $conn->commit();
-            $flashMsg = "Đã hủy đơn hàng #{$ord['order_code']} và hoàn lại tồn kho.";
+            $flashMsg = "Đã hủy đơn hàng #{$ord['order_code']} và hoàn lại tồn kho."
+                . ($paidBeforeCancel > 0 ? " Số tiền " . formatVND($paidBeforeCancel) . " bạn đã chuyển trước đó đã được đưa vào danh sách chờ hoàn lại." : "");
         } catch (Exception $e) {
             if ($conn->inTransaction()) $conn->rollBack();
             $flashErr = $e->getMessage();
@@ -58,12 +70,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cance
 $orders = [];
 $didLookup = ($searchCode !== '' || $searchPhone !== '');
 if ($searchCode !== '' && $searchPhone !== '') {
+    // Khách vãng lai bắt buộc khớp đủ cả Mã đơn lẫn SĐT (NFR-04)
     $stmt = $conn->prepare("SELECT * FROM orders WHERE order_code = ? AND customer_phone = ? ORDER BY created_at DESC");
     $stmt->execute([$searchCode, $searchPhone]);
     $orders = $stmt->fetchAll();
-} elseif (!$didLookup && isAdmin()) {
-    $orders = $conn->query("SELECT * FROM orders ORDER BY created_at DESC LIMIT 20")->fetchAll();
-} elseif (!$didLookup && $user) {
+} elseif (!$didLookup && $user && !isAdmin()) {
+    // Thành viên xem toàn bộ lịch sử đơn theo user_id hoặc số điện thoại cá nhân
     if (!empty($user['phone'])) {
         $stmt = $conn->prepare("SELECT * FROM orders WHERE user_id = ? OR customer_phone = ? ORDER BY created_at DESC");
         $stmt->execute([$user['user_id'], $user['phone']]);
@@ -74,23 +86,8 @@ if ($searchCode !== '' && $searchPhone !== '') {
     $orders = $stmt->fetchAll();
 }
 
-// Nạp chi tiết danh sách sách trong từng đơn hàng (order_items)
-$orderItemsMap = [];
-if (!empty($orders)) {
-    $orderIds = array_map(fn($o) => (int)$o['order_id'], $orders);
-    $placeholders = implode(',', array_fill(0, count($orderIds), '?'));
-    $itStmt = $conn->prepare("
-        SELECT oi.*, b.title, b.image_url, b.author
-        FROM order_items oi
-        LEFT JOIN books b ON oi.book_id = b.book_id
-        WHERE oi.order_id IN ({$placeholders})
-        ORDER BY oi.item_id ASC
-    ");
-    $itStmt->execute($orderIds);
-    foreach ($itStmt->fetchAll() as $row) {
-        $orderItemsMap[(int)$row['order_id']][] = $row;
-    }
-}
+// Nạp chi tiết danh sách sách trong từng đơn bằng 1 câu WHERE IN (tránh N+1 query)
+$orderItemsMap = fetchOrderItemsMap($conn, $orders);
 
 $pageTitle = 'Tra cứu & Lịch sử đơn hàng';
 require_once __DIR__ . '/header.php';
@@ -102,17 +99,12 @@ require_once __DIR__ . '/header.php';
         <div>
             <h1 class="font-serif-editorial text-2xl sm:text-3xl font-bold text-ink">Tra cứu &amp; Lịch sử đơn hàng</h1>
             <p class="text-xs sm:text-sm text-stone-500 mt-1">
-                Kiểm tra trạng thái giao hàng, xem lại chi tiết sách đã mua hoặc mở lại mã VietQR để thanh toán.
+                Kiểm tra trạng thái giao hàng, xem lại chi tiết sách đã mua hoặc mở lại mã QR chuyển khoản để thanh toán.
             </p>
         </div>
-        <?php if (isAdmin()): ?>
-            <a href="admin.php" class="bg-forest hover:bg-forest-hover text-white px-4 py-2 rounded-lg text-xs font-semibold transition">
-                Mở trang Quản trị <i class="fa-solid fa-arrow-right text-[10px] ml-1"></i>
-            </a>
-        <?php endif; ?>
     </div>
 
-    <!-- Form tra cứu bảo mật cho khách vãng lai (Mã đơn + SĐT theo NFR-06) -->
+    <!-- Form tra cứu bảo mật cho khách vãng lai (bắt buộc đúng cặp Mã đơn + SĐT theo NFR-04) -->
     <form method="GET" class="bg-white border border-sand rounded-2xl p-5 shadow-xs space-y-3">
         <div class="text-xs font-semibold text-ink flex items-center gap-2">
             <i class="fa-solid fa-magnifying-glass text-forest"></i>
@@ -183,7 +175,16 @@ require_once __DIR__ . '/header.php';
                 $oid   = (int)$o['order_id'];
                 $items = $orderItemsMap[$oid] ?? [];
                 $meta  = getOrderStatusMeta($o['payment_status']);
-                $canCancel = in_array($o['payment_status'], ['Chờ quét VietQR', 'Thanh toán COD'], true);
+                $paidAmt      = (float)($o['paid_amount'] ?? 0);
+                $finalAmt     = (float)$o['final_amount'];
+                $overpaidAmt  = (float)($o['overpaid_amount'] ?? 0);
+                $remainingAmt = max(0.0, $finalAmt - $paidAmt);
+                $isPartial    = ($o['payment_status'] === 'Thanh toán thiếu');
+                $isQrMethod   = in_array($o['payment_method'], ['BANK_QR', 'VIETQR'], true);
+                $canPayQr     = ($isQrMethod && in_array($o['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu'], true));
+                $canCancel    = in_array($o['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu', 'Thanh toán COD'], true);
+                $localQrUrl   = buildVietQrUrl($isPartial ? $remainingAmt : $finalAmt, $o['order_code']) . '&v=' . (int)round($paidAmt);
+                $refMeta      = getRefundStatusMeta($o['refund_status'] ?? 'NONE');
             ?>
                 <article class="bg-white border border-sand rounded-2xl overflow-hidden shadow-xs">
                     <!-- Phần đầu đơn hàng -->
@@ -194,7 +195,7 @@ require_once __DIR__ . '/header.php';
                                 <i class="fa-regular fa-clock mr-1"></i><?= htmlspecialchars(date('d/m/Y H:i', strtotime($o['created_at']))) ?>
                             </span>
                             <span class="text-stone-500">
-                                Phương thức: <strong class="text-ink"><?= $o['payment_method'] === 'VIETQR' ? 'VietQR NAPAS' : 'COD' ?></strong>
+                                Phương thức: <strong class="text-ink"><?= $isQrMethod ? 'Chuyển khoản QR' : 'COD' ?></strong>
                             </span>
                         </div>
                         <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold <?= $meta['bg'] ?>">
@@ -247,24 +248,46 @@ require_once __DIR__ . '/header.php';
                                         (-<?= formatVND($o['discount_amount']) ?>)
                                     </div>
                                 <?php endif; ?>
+                                <?php if ($isPartial): ?>
+                                    <div class="inline-flex items-center gap-1.5 mt-1 px-2.5 py-1 rounded-lg bg-orange-50 border border-orange-200 text-orange-900 font-medium">
+                                        <i class="fa-solid fa-triangle-exclamation text-orange-600"></i>
+                                        <span>Đã nhận <strong><?= formatVND($paidAmt) ?></strong> · Còn thiếu <strong class="text-terracotta"><?= formatVND($remainingAmt) ?></strong></span>
+                                    </div>
+                                <?php endif; ?>
+                                <?php if ($overpaidAmt > 0): ?>
+                                    <div class="inline-flex flex-wrap items-center gap-1.5 mt-1 px-2.5 py-1 rounded-lg border <?= $refMeta['bg'] ?> font-medium">
+                                        <i class="fa-solid fa-rotate-left"></i>
+                                        <span>Tiền thừa / hoàn lại: <strong><?= formatVND($overpaidAmt) ?></strong> (<?= htmlspecialchars($refMeta['label']) ?>)</span>
+                                        <?php if (!empty($o['refund_note'])): ?>
+                                            <span class="text-[11px] opacity-85">· <?= htmlspecialchars($o['refund_note']) ?></span>
+                                        <?php endif; ?>
+                                    </div>
+                                <?php endif; ?>
                             </div>
 
                             <div class="flex flex-wrap items-center gap-3 md:justify-end">
                                 <div class="text-right mr-2">
-                                    <div class="text-[11px] text-stone-500">Tổng thanh toán</div>
-                                    <div class="text-lg font-bold text-terracotta"><?= formatVND($o['final_amount']) ?></div>
+                                    <div class="text-[11px] text-stone-500"><?= $isPartial ? 'Còn thiếu cần bù' : 'Tổng thanh toán' ?></div>
+                                    <div class="text-lg font-bold text-terracotta"><?= formatVND($isPartial ? $remainingAmt : $finalAmt) ?></div>
+                                    <?php if ($isPartial): ?>
+                                        <div class="text-[10px] text-stone-400">Tổng đơn: <?= formatVND($finalAmt) ?></div>
+                                    <?php endif; ?>
                                 </div>
 
-                                <?php if (!empty($o['vietqr_url']) && $o['payment_method'] === 'VIETQR' && $o['payment_status'] === 'Chờ quét VietQR'): ?>
+                                <?php if ($canPayQr): ?>
                                     <button type="button"
-                                            onclick='openVietQrModal(<?= json_encode([
-                                                "code"   => $o["order_code"],
-                                                "url"    => $o["vietqr_url"],
-                                                "amount" => (float)$o["final_amount"],
-                                                "memo"   => "THANH TOAN " . $o["order_code"],
+                                            onclick='openPaymentQrModal(<?= json_encode([
+                                                "code"      => $o["order_code"],
+                                                "phone"     => $o["customer_phone"],
+                                                "url"       => $localQrUrl,
+                                                "amount"    => $isPartial ? $remainingAmt : $finalAmt,
+                                                "paid"      => $paidAmt,
+                                                "final"     => $finalAmt,
+                                                "isPartial" => $isPartial,
+                                                "memo"      => "THANH TOAN " . $o["order_code"],
                                             ]) ?>)'
-                                            class="bg-forest hover:bg-forest-hover text-white px-3.5 py-2 rounded-lg font-semibold inline-flex items-center gap-1.5 transition">
-                                        <i class="fa-solid fa-qrcode"></i> Quét VietQR
+                                            class="<?= $isPartial ? 'bg-orange-600 hover:bg-orange-700' : 'bg-forest hover:bg-forest-hover' ?> text-white px-3.5 py-2 rounded-lg font-semibold inline-flex items-center gap-1.5 transition">
+                                        <i class="fa-solid fa-qrcode"></i> <?= $isPartial ? 'Quét QR bù thiếu' : 'Quét mã QR' ?>
                                     </button>
                                 <?php endif; ?>
 
@@ -290,21 +313,25 @@ require_once __DIR__ . '/header.php';
     <?php endif; ?>
 </main>
 
-<!-- Modal hiển thị mã VietQR trực tiếp -->
-<div id="vietQrModal" onclick="if(event.target===this) closeVietQrModal()"
+<!-- Modal hiển thị mã QR tự sinh nội bộ & tự động kiểm tra trạng thái -->
+<div id="paymentQrModal" onclick="if(event.target===this) closePaymentQrModal()"
      class="hidden fixed inset-0 z-50 bg-ink/60 backdrop-blur-xs flex items-center justify-center p-4">
     <div class="bg-white border border-sand rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
         <div class="flex items-center justify-between">
             <h3 class="font-serif-editorial font-bold text-base text-ink">
-                Thanh toán VietQR · <span id="qrModalOrderCode" class="font-mono-code text-terracotta"></span>
+                Thanh toán QR · <span id="qrModalOrderCode" class="font-mono-code text-terracotta"></span>
             </h3>
-            <button type="button" onclick="closeVietQrModal()" class="w-8 h-8 rounded-lg hover:bg-linen text-stone-500 flex items-center justify-center">
+            <button type="button" onclick="closePaymentQrModal()" class="w-8 h-8 rounded-lg hover:bg-linen text-stone-500 flex items-center justify-center">
                 <i class="fa-solid fa-xmark"></i>
             </button>
         </div>
 
+        <div id="qrModalStatusBanner" class="text-xs px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-center font-medium">
+            Đang chờ tự động đối soát tiền vào...
+        </div>
+
         <div class="text-center p-3 bg-paper border border-sand rounded-xl">
-            <img id="qrModalImg" src="" alt="VietQR" class="w-60 h-auto mx-auto rounded-lg">
+            <img id="qrModalImg" src="" alt="Mã QR" class="w-56 h-56 mx-auto rounded-lg">
         </div>
 
         <div class="bg-paper border border-sand rounded-xl p-4 space-y-2 text-xs">
@@ -317,7 +344,7 @@ require_once __DIR__ . '/header.php';
                     <button type="button" onclick="copyTextValue('<?= htmlspecialchars(VIETQR_ACCOUNT_NO, ENT_QUOTES) ?>', 'số tài khoản')" class="text-stone-400 hover:text-forest"><i class="fa-regular fa-copy"></i></button>
                 </span>
             </div>
-            <div class="flex justify-between"><span class="text-stone-500">Số tiền:</span><strong id="qrModalAmount" class="text-terracotta text-sm"></strong></div>
+            <div class="flex justify-between"><span id="qrModalAmountLabel" class="text-stone-500">Số tiền cần chuyển:</span><strong id="qrModalAmount" class="text-terracotta text-sm"></strong></div>
             <div class="flex justify-between items-center pt-1.5 border-t border-sand">
                 <span class="text-stone-500">Nội dung CK:</span>
                 <span class="inline-flex items-center gap-1.5">
@@ -327,7 +354,7 @@ require_once __DIR__ . '/header.php';
             </div>
         </div>
 
-        <button type="button" onclick="closeVietQrModal()"
+        <button type="button" onclick="closePaymentQrModal()"
                 class="w-full py-2.5 rounded-lg bg-forest hover:bg-forest-hover text-white text-xs font-semibold transition">
             Đóng lại
         </button>
@@ -335,15 +362,51 @@ require_once __DIR__ . '/header.php';
 </div>
 
 <script>
-    function openVietQrModal(info) {
+    let qrModalPollTimer = null;
+    function openPaymentQrModal(info) {
+        if (qrModalPollTimer) { clearInterval(qrModalPollTimer); qrModalPollTimer = null; }
         document.getElementById('qrModalOrderCode').textContent = '#' + info.code;
         document.getElementById('qrModalImg').src = info.url;
+        document.getElementById('qrModalAmountLabel').textContent = info.isPartial ? 'Số tiền còn thiếu cần bù:' : 'Số tiền cần chuyển:';
         document.getElementById('qrModalAmount').textContent = Math.round(info.amount).toLocaleString('vi-VN') + 'đ';
         document.getElementById('qrModalMemo').textContent = info.memo;
-        document.getElementById('vietQrModal').classList.remove('hidden');
+        const banner = document.getElementById('qrModalStatusBanner');
+        if (info.isPartial) {
+            banner.className = 'text-xs px-3 py-2 rounded-xl bg-orange-50 border border-orange-300 text-orange-900 text-center font-semibold';
+            banner.textContent = 'Đã nhận ' + Math.round(info.paid).toLocaleString('vi-VN') + 'đ / ' + Math.round(info.final).toLocaleString('vi-VN') + 'đ — Quét mã QR bên dưới để bù phần thiếu!';
+        } else {
+            banner.className = 'text-xs px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-center font-medium';
+            banner.textContent = 'Đang chờ tự động đối soát tiền vào (tự làm mới mỗi 5 giây)...';
+        }
+        document.getElementById('paymentQrModal').classList.remove('hidden');
+
+        if (info.phone) {
+            qrModalPollTimer = setInterval(async () => {
+                try {
+                    const res = await fetch('order_status.php?order_code=' + encodeURIComponent(info.code) + '&phone=' + encodeURIComponent(info.phone));
+                    if (!res.ok) return;
+                    const d = await res.json();
+                    if (!d.ok) return;
+                    if (d.reconcile_state === 'PAID' || d.reconcile_state === 'OVERPAID') {
+                        clearInterval(qrModalPollTimer);
+                        qrModalPollTimer = null;
+                        banner.className = 'text-xs px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-center font-semibold';
+                        banner.textContent = d.reconcile_state === 'OVERPAID'
+                            ? 'Đã xác nhận thanh toán! Tiền thừa ' + Math.round(d.overpaid_amount).toLocaleString('vi-VN') + 'đ sẽ được hoàn lại.'
+                            : 'Đã nhận đủ tiền và tự động xác nhận thanh toán! Tải lại trang để xem.';
+                    } else if (d.reconcile_state === 'PARTIAL_PAID') {
+                        banner.className = 'text-xs px-3 py-2 rounded-xl bg-orange-50 border border-orange-300 text-orange-900 text-center font-semibold';
+                        banner.textContent = 'Đã nhận ' + Math.round(d.paid_amount).toLocaleString('vi-VN') + 'đ — Còn thiếu ' + Math.round(d.remaining_amount).toLocaleString('vi-VN') + 'đ (mã QR đã cập nhật)!';
+                        document.getElementById('qrModalAmount').textContent = Math.round(d.remaining_amount).toLocaleString('vi-VN') + 'đ';
+                        document.getElementById('qrModalImg').src = d.qr_url;
+                    }
+                } catch (e) {}
+            }, 5000);
+        }
     }
-    function closeVietQrModal() {
-        document.getElementById('vietQrModal').classList.add('hidden');
+    function closePaymentQrModal() {
+        if (qrModalPollTimer) { clearInterval(qrModalPollTimer); qrModalPollTimer = null; }
+        document.getElementById('paymentQrModal').classList.add('hidden');
     }
 </script>
 

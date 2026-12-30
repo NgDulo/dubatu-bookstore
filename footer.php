@@ -1,5 +1,8 @@
 <?php
+// =============================================================================
 // File: footer.php
+// Vai trò: Chân trang DÀNH RIÊNG cho cửa hàng khách hàng (Storefront).
+// =============================================================================
 ?>
     <!-- Chân trang nhà sách -->
     <footer class="bg-[#1C2520] text-[#D2CCC0] mt-20 border-t border-black/10">
@@ -18,7 +21,7 @@
                         </div>
                     </a>
                     <p class="text-xs leading-relaxed text-[#B8B0A0] max-w-sm">
-                        Nhà sách trực tuyến chọn lọc sách văn học, kinh tế, kỹ năng, ngoại văn, truyện tranh và văn phòng phẩm chính hãng. Tích hợp thanh toán VietQR NAPAS 24/7 và giao hàng toàn quốc.
+                        Nhà sách trực tuyến chọn lọc sách văn học, kinh tế, kỹ năng, ngoại văn, truyện tranh và văn phòng phẩm chính hãng. Tích hợp thanh toán QR 24/7 và giao hàng toàn quốc.
                     </p>
                     <div class="flex items-center gap-2 text-xs text-[#E8C58E]">
                         <i class="fa-solid fa-location-dot"></i>
@@ -61,13 +64,13 @@
                         <div class="text-[11px] uppercase tracking-wider text-[#9A9282] font-semibold">Phương thức chấp nhận</div>
                         <div class="flex flex-wrap gap-2 text-[11px]">
                             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-white/10 text-white font-medium border border-white/10">
-                                <i class="fa-solid fa-qrcode text-[#E8C58E]"></i> VietQR NAPAS
+                                <i class="fa-solid fa-qrcode text-[#E8C58E]"></i> Chuyển khoản QR
                             </span>
                             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-white/10 text-[#E6E0D5] border border-white/10">
                                 <i class="fa-solid fa-money-bill-wave text-[#E8C58E]"></i> Thanh toán COD
                             </span>
                             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-white/10 text-[#E6E0D5] border border-white/10">
-                                <i class="fa-solid fa-building-columns text-[#E8C58E]"></i> MB Bank
+                                <i class="fa-solid fa-building-columns text-[#E8C58E]"></i> Vietcombank
                             </span>
                         </div>
                     </div>
@@ -76,7 +79,7 @@
 
             <div class="pt-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-[11px] text-[#9A9282]">
                 <div>© 2026 Nhà Sách DUBATU. Bảo lưu mọi quyền.</div>
-                <div>Hệ thống nhà sách trực tuyến tích hợp thanh toán VietQR NAPAS 247.</div>
+                <div>Hệ thống nhà sách trực tuyến tích hợp thanh toán QR &amp; đối soát tự động.</div>
             </div>
         </div>
     </footer>

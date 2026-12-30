@@ -1,5 +1,11 @@
 <?php
-// File: logout.php — Đăng xuất an toàn, dọn sạch giỏ tạm phiên để tránh lẫn giữa các tài khoản
+// =============================================================================
+// File: logout.php
+// Vai trò: Đăng xuất an toàn cho khách hàng, dọn sạch giỏ tạm phiên (chống lẫn
+//          tài khoản trên cùng trình duyệt) & tái tạo Session ID mới.
+// Lưu ý: Giỏ hàng thành viên đã được đồng bộ bền vững trong bảng user_cart.
+// Ánh xạ báo cáo: FR-08, NFR-03.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 unset(

@@ -1,5 +1,9 @@
 <?php
-// File: profile.php — Quản lý thông tin tài khoản, địa chỉ giao hàng & đổi mật khẩu
+// =============================================================================
+// File: profile.php
+// Vai trò: Quản lý hồ sơ giao hàng mặc định & đổi mật khẩu (yêu cầu mật khẩu cũ).
+// Ánh xạ báo cáo: FR-08, NFR-02 (CSRF + password_verify/bcrypt).
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 if (!isLoggedIn()) {

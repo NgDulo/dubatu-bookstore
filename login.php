@@ -1,5 +1,10 @@
 <?php
-// File: login.php — Đăng nhập tài khoản Khách hàng & Quản trị viên
+// =============================================================================
+// File: login.php
+// Vai trò: Đăng nhập dành cho Khách hàng (Độc giả DUBATU).
+// Lưu ý: Quản trị viên có cổng đăng nhập tách biệt tại admin_login.php.
+// Ánh xạ báo cáo: FR-08, NFR-02 (bcrypt + CSRF + session_regenerate_id).
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 if (isLoggedIn()) {
@@ -56,7 +61,7 @@ require_once __DIR__ . '/header.php';
                 <i class="fa-solid fa-book-open"></i>
             </div>
             <h1 class="font-serif-editorial text-2xl font-bold text-ink">Đăng nhập DUBATU</h1>
-            <p class="text-xs text-stone-500">Dùng chung cho tài khoản Độc giả và Quản trị viên</p>
+            <p class="text-xs text-stone-500">Đăng nhập tài khoản Độc giả để theo dõi đơn hàng &amp; lưu giỏ sách</p>
         </div>
 
         <?php if ($error): ?>
@@ -93,9 +98,16 @@ require_once __DIR__ . '/header.php';
             </button>
         </form>
 
-        <div class="pt-4 border-t border-sand text-center text-xs text-stone-500">
-            Chưa có tài khoản?
-            <a href="register.php" class="text-forest font-semibold hover:underline">Đăng ký thành viên mới</a>
+        <div class="pt-4 border-t border-sand text-center space-y-2 text-xs text-stone-500">
+            <div>
+                Chưa có tài khoản?
+                <a href="register.php" class="text-forest font-semibold hover:underline">Đăng ký thành viên mới</a>
+            </div>
+            <div>
+                <a href="admin_login.php" class="text-[11px] text-stone-400 hover:text-forest transition">
+                    Quản trị viên? Đăng nhập Cổng quản trị →
+                </a>
+            </div>
         </div>
     </div>
 </main>

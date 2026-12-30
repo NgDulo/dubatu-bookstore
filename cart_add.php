@@ -1,5 +1,9 @@
 <?php
-// File: cart_add.php — Endpoint thêm nhanh sản phẩm vào giỏ hàng qua AJAX / POST
+// =============================================================================
+// File: cart_add.php
+// Vai trò: Endpoint AJAX POST thêm nhanh sản phẩm vào giỏ (có CSRF & kiểm tra kho).
+// Ánh xạ báo cáo: FR-02, FR-03, NFR-02.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 header("Content-Type: application/json; charset=UTF-8");

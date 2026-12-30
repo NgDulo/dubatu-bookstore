@@ -1,5 +1,15 @@
 <?php
-// File: cart.php — Giỏ hàng chọn lọc (tích chọn sản phẩm, kiểm tra tồn kho, áp dụng mã giảm giá)
+// =============================================================================
+// File: cart.php
+// Vai trò: Giỏ hàng chọn lọc (tích chọn từng món, kiểm tra tồn kho, áp voucher).
+// Luồng xử lý:
+//   1) Đồng bộ lại giá bán & tồn kho mới nhất từ CSDL (refreshCartItemsFromDb).
+//   2) Xử lý AJAX sync_selection khi khách tích/bỏ tích sản phẩm.
+//   3) Xử lý form POST (tăng/giảm/xóa đơn/xóa hàng loạt/chuyển sang checkout.php).
+//   4) Tính tạm tính CHỈ cho các sản phẩm đang được tích chọn.
+//   5) Đánh giá mã giảm giá qua hàm dùng chung evaluatePromotion() (BR-02, BR-03).
+// Ánh xạ báo cáo: FR-03, FR-04.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 // Luôn đồng bộ giá và tồn kho mới nhất từ CSDL
@@ -130,7 +140,7 @@ $activePromos = $conn->query("
     ORDER BY first_order_only DESC, min_order_value ASC
 ")->fetchAll();
 
-// 6. Kiểm tra và tính mã giảm giá
+// 6. Kiểm tra và tính mã giảm giá bằng hàm dùng chung evaluatePromotion() (BR-02, BR-03)
 $voucherCode    = strtoupper(trim($_GET['apply'] ?? ($_SESSION['applied_voucher']['code'] ?? '')));
 $discountAmount = 0;
 $voucherMsg     = '';
@@ -138,46 +148,24 @@ $voucherOk      = false;
 $promoData      = null;
 
 if ($voucherCode !== '') {
-    $stmt = $conn->prepare("SELECT * FROM promotions WHERE promo_code = ? AND is_active = 1 AND end_date >= CURDATE()");
-    $stmt->execute([$voucherCode]);
-    $promo = $stmt->fetch();
+    $u     = isLoggedIn() ? currentUser() : null;
+    $check = evaluatePromotion($conn, $voucherCode, (float)$subTotal, $u['phone'] ?? '', $u ? (int)$u['user_id'] : null);
 
-    if (!$promo) {
+    if (!$check['ok']) {
         unset($_SESSION['applied_voucher']);
-        $voucherMsg = "Mã giảm giá \"{$voucherCode}\" không tồn tại hoặc đã hết hạn.";
+        $voucherMsg = $check['message'];
     } else {
-        $alreadyOrdered = false;
-        if (!empty($promo['first_order_only']) && isLoggedIn()) {
-            $u = currentUser();
-            $chk = $conn->prepare("SELECT COUNT(*) FROM orders WHERE (user_id = ?" . (!empty($u['phone']) ? " OR customer_phone = ?" : "") . ") AND payment_status != 'Đã hủy'");
-            $chk->execute(!empty($u['phone']) ? [$u['user_id'], $u['phone']] : [$u['user_id']]);
-            $alreadyOrdered = ((int)$chk->fetchColumn() > 0);
-        }
-
-        if ($alreadyOrdered) {
-            unset($_SESSION['applied_voucher']);
-            $voucherMsg = "Mã {$voucherCode} chỉ áp dụng cho đơn hàng đầu tiên của bạn.";
-        } elseif ($subTotal <= 0) {
-            unset($_SESSION['applied_voucher']);
-            $voucherMsg = "Hãy tích chọn sản phẩm muốn mua để áp dụng mã {$voucherCode}.";
-        } elseif ($subTotal < floatval($promo['min_order_value'])) {
-            unset($_SESSION['applied_voucher']);
-            $voucherMsg = "Tổng tiền các sản phẩm đã chọn cần tối thiểu " . formatVND($promo['min_order_value']) . " để dùng mã {$voucherCode}.";
-        } else {
-            $discountAmount = round($subTotal * ($promo['discount_percent'] / 100));
-            if ($discountAmount > floatval($promo['max_discount'])) {
-                $discountAmount = floatval($promo['max_discount']);
-            }
-            $_SESSION['applied_voucher'] = ['code' => $voucherCode, 'discount' => $discountAmount];
-            $voucherOk = true;
-            $voucherMsg = "Đã áp dụng mã {$voucherCode}: giảm " . formatVND($discountAmount);
-            $promoData = [
-                'percent' => (int)$promo['discount_percent'],
-                'max'     => (float)$promo['max_discount'],
-                'min'     => (float)$promo['min_order_value'],
-                'code'    => $promo['promo_code']
-            ];
-        }
+        $promo          = $check['promo'];
+        $discountAmount = $check['discount'];
+        $_SESSION['applied_voucher'] = ['code' => $promo['promo_code'], 'discount' => $discountAmount];
+        $voucherOk  = true;
+        $voucherMsg = $check['message'];
+        $promoData  = [
+            'percent' => (int)$promo['discount_percent'],
+            'max'     => (float)$promo['max_discount'],
+            'min'     => (float)$promo['min_order_value'],
+            'code'    => $promo['promo_code'],
+        ];
     }
 }
 

@@ -1,5 +1,11 @@
 <?php
+// =============================================================================
 // File: header.php
+// Vai trò: Khung đầu trang DÀNH RIÊNG cho cửa hàng khách hàng (Storefront).
+// Bao gồm: Topbar tiện ích, thanh tìm kiếm, menu danh mục 2 cấp động, giỏ hàng,
+//          khung Toast thông báo nổi & các hàm JS dùng chung (quickAddToCart).
+// Ánh xạ báo cáo: FR-01 (Menu danh mục 2 cấp), NFR-05 (Responsive mobile/desktop).
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 $cartCount = getCartTotalQty();
@@ -66,7 +72,7 @@ $pageTitle   = isset($pageTitle) ? ($pageTitle . ' | Nhà Sách DUBATU') : 'Nhà
                 <span class="hidden md:inline text-white/30">|</span>
                 <span class="hidden md:inline-flex items-center gap-1.5 text-[#D8D0C2]">
                     <i class="fa-solid fa-qrcode text-[#E8C58E] text-[10px]"></i>
-                    <span>Thanh toán VietQR NAPAS 24/7 &amp; Giao hàng toàn quốc</span>
+                    <span>Thanh toán QR 24/7 &amp; Giao hàng toàn quốc</span>
                 </span>
             </div>
             <div class="hidden sm:flex items-center gap-4 shrink-0 text-[#D8D0C2]">
@@ -143,8 +149,10 @@ $pageTitle   = isset($pageTitle) ? ($pageTitle . ' | Nhà Sách DUBATU') : 'Nhà
                                     <div class="text-[11px] text-stone-500 truncate"><?= htmlspecialchars($user['email']) ?></div>
                                 </div>
                                 <?php if (isAdmin()): ?>
-                                    <a href="admin.php" class="flex items-center gap-2.5 px-3.5 py-2 text-amber-800 font-semibold hover:bg-amber-50 transition">
-                                        <i class="fa-solid fa-sliders w-4 text-center"></i> Trang quản trị
+                                    <a href="admin.php" target="_blank" rel="noopener"
+                                       class="flex items-center justify-between gap-2 px-3.5 py-2 text-amber-800 font-semibold hover:bg-amber-50 transition">
+                                        <span class="flex items-center gap-2.5"><i class="fa-solid fa-sliders w-4 text-center"></i> Mở Cổng quản trị</span>
+                                        <i class="fa-solid fa-arrow-up-right-from-square text-[10px] opacity-70"></i>
                                     </a>
                                 <?php endif; ?>
                                 <a href="profile.php" class="flex items-center gap-2.5 px-3.5 py-2 text-stone-700 hover:bg-linen hover:text-forest transition">
@@ -250,11 +258,6 @@ $pageTitle   = isset($pageTitle) ? ($pageTitle . ' | Nhà Sách DUBATU') : 'Nhà
                     <a href="index.php#voucherSection" class="inline-flex items-center gap-1.5 text-terracotta hover:text-terracotta-hover font-semibold transition">
                         <i class="fa-solid fa-ticket text-[11px]"></i> Kho Voucher
                     </a>
-                    <?php if (isAdmin()): ?>
-                        <a href="admin.php" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-100 text-amber-900 font-semibold hover:bg-amber-200 transition">
-                            <i class="fa-solid fa-shield-halved text-[11px]"></i> Quản trị
-                        </a>
-                    <?php endif; ?>
                 </div>
             </div>
         </nav>
@@ -288,9 +291,6 @@ $pageTitle   = isset($pageTitle) ? ($pageTitle . ' | Nhà Sách DUBATU') : 'Nhà
                 <a href="orders.php" class="px-3 py-1.5 rounded-lg bg-linen text-stone-700 font-medium">Tra cứu đơn hàng</a>
                 <?php if ($user): ?>
                     <a href="profile.php" class="px-3 py-1.5 rounded-lg bg-linen text-stone-700 font-medium">Tài khoản</a>
-                <?php endif; ?>
-                <?php if (isAdmin()): ?>
-                    <a href="admin.php" class="px-3 py-1.5 rounded-lg bg-amber-100 text-amber-900 font-semibold">Quản trị</a>
                 <?php endif; ?>
             </div>
         </div>

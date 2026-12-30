@@ -1,0 +1,383 @@
+<?php
+// =============================================================================
+// File: lib/OrderService.php
+// Vai trò: Toàn bộ nghiệp vụ lõi về Đơn hàng, Khuyến mãi, Tồn kho & Đối soát dòng tiền.
+// Ánh xạ báo cáo:
+//   - BR-01: Chốt giá máy chủ (order_items.unit_price).
+//   - BR-02 & BR-03: Kiểm tra voucher & điều kiện đơn đầu tiên (WELCOME20).
+//   - BR-04: Đặt hàng nguyên tử ACID + ksort(book_id) chống Deadlock + SELECT ... FOR UPDATE.
+//   - BR-05: Sinh mã đơn duy nhất DBTxxxxxx.
+//   - BR-06: Hủy đơn hoàn tồn kho & khóa trạng thái kết thúc ('Hoàn tất', 'Đã hủy').
+//   - BR-07: Đối soát dòng tiền lũy đẳng (UNIQUE gateway_tx_id), cộng dồn chuyển thiếu & ghi nhận hoàn thừa.
+// =============================================================================
+
+/**
+ * Sinh mã đơn hàng duy nhất định dạng DBT + 6 chữ số (BR-05).
+ */
+function generateUniqueOrderCode(PDO $conn): string
+{
+    $checkStmt = $conn->prepare("SELECT 1 FROM orders WHERE order_code = ? LIMIT 1");
+    for ($attempt = 0; $attempt < 15; $attempt++) {
+        $candidate = 'DBT' . str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+        $checkStmt->execute([$candidate]);
+        if (!$checkStmt->fetch()) {
+            return $candidate;
+        }
+    }
+    throw new Exception("Không thể sinh mã đơn hàng duy nhất. Vui lòng thử lại.");
+}
+
+/**
+ * Kiểm tra & tính toán chiết khấu Voucher tập trung phía máy chủ (BR-02, BR-03).
+ * Dùng chung cho cả cart.php, checkout.php và api.php để tránh lặp code.
+ */
+function evaluatePromotion(PDO $conn, string $promoCode, float $subTotal, string $customerPhone = '', ?int $userId = null): array
+{
+    $code = strtoupper(trim($promoCode));
+    if ($code === '') {
+        return ['ok' => false, 'code' => 400, 'reason' => 'empty', 'discount' => 0.0, 'final' => max(0.0, $subTotal), 'promo' => null, 'message' => 'Chưa nhập mã khuyến mãi.'];
+    }
+
+    $stmt = $conn->prepare("
+        SELECT * FROM promotions
+        WHERE promo_code = ? AND is_active = 1 AND end_date >= CURDATE()
+        LIMIT 1
+    ");
+    $stmt->execute([$code]);
+    $promo = $stmt->fetch();
+
+    if (!$promo) {
+        return ['ok' => false, 'code' => 422, 'reason' => 'not_found', 'discount' => 0.0, 'final' => max(0.0, $subTotal), 'promo' => null, 'message' => "Mã giảm giá \"{$code}\" không tồn tại hoặc đã hết hạn."];
+    }
+
+    // Kiểm tra quy tắc đơn hàng đầu tiên (BR-03): chỉ tính các đơn khác trạng thái 'Đã hủy'
+    if (!empty($promo['first_order_only']) && ($customerPhone !== '' || ($userId !== null && $userId > 0))) {
+        $conds  = [];
+        $params = [];
+        if ($customerPhone !== '') {
+            $conds[]  = 'customer_phone = ?';
+            $params[] = $customerPhone;
+        }
+        if ($userId !== null && $userId > 0) {
+            $conds[]  = 'user_id = ?';
+            $params[] = $userId;
+        }
+        $chkSql  = "SELECT COUNT(*) FROM orders WHERE (" . implode(' OR ', $conds) . ") AND payment_status != 'Đã hủy'";
+        $chkStmt = $conn->prepare($chkSql);
+        $chkStmt->execute($params);
+        if ((int)$chkStmt->fetchColumn() > 0) {
+            return [
+                'ok'       => false,
+                'code'     => 422,
+                'reason'   => 'first_order_used',
+                'discount' => 0.0,
+                'final'    => max(0.0, $subTotal),
+                'promo'    => $promo,
+                'message'  => "Mã {$code} chỉ áp dụng cho đơn hàng đầu tiên (tài khoản hoặc số điện thoại này đã từng đặt hàng).",
+            ];
+        }
+    }
+
+    if ($subTotal <= 0) {
+        return ['ok' => false, 'code' => 422, 'reason' => 'empty_subtotal', 'discount' => 0.0, 'final' => 0.0, 'promo' => $promo, 'message' => "Hãy chọn sản phẩm muốn mua để áp dụng mã {$code}."];
+    }
+
+    if ($subTotal < (float)$promo['min_order_value']) {
+        return [
+            'ok'       => false,
+            'code'     => 422,
+            'reason'   => 'min_order',
+            'discount' => 0.0,
+            'final'    => max(0.0, $subTotal),
+            'promo'    => $promo,
+            'message'  => "Đơn hàng cần tối thiểu " . formatVND($promo['min_order_value']) . " để dùng mã {$code}.",
+        ];
+    }
+
+    // Công thức BR-02: giảm = min(max_discount, round(tạm_tính * % / 100))
+    $discount = round($subTotal * ((float)$promo['discount_percent'] / 100));
+    if ($discount > (float)$promo['max_discount']) {
+        $discount = (float)$promo['max_discount'];
+    }
+
+    return [
+        'ok'       => true,
+        'code'     => 200,
+        'reason'   => 'ok',
+        'discount' => $discount,
+        'final'    => max(0.0, $subTotal - $discount),
+        'promo'    => $promo,
+        'message'  => "Đã áp dụng mã {$code}: giảm " . formatVND($discount),
+    ];
+}
+
+/**
+ * Hoàn trả tồn kho và trừ lượt bán khi đơn hàng bị hủy (BR-06).
+ * Luôn được gọi bên trong PDO Transaction đang mở.
+ */
+function restoreOrderStock(PDO $conn, int $orderId): void
+{
+    $itemsStmt = $conn->prepare("SELECT book_id, quantity FROM order_items WHERE order_id = ? ORDER BY book_id ASC");
+    $itemsStmt->execute([$orderId]);
+    $items = $itemsStmt->fetchAll();
+
+    $restoreStmt = $conn->prepare("
+        UPDATE books
+        SET stock = stock + ?, sold_count = GREATEST(0, sold_count - ?)
+        WHERE book_id = ?
+    ");
+    foreach ($items as $it) {
+        $qty = max(0, (int)$it['quantity']);
+        if ($qty > 0) {
+            $restoreStmt->execute([$qty, $qty, (int)$it['book_id']]);
+        }
+    }
+}
+
+/**
+ * Nạp danh sách chi tiết sách (order_items) cho nhiều đơn bằng 1 câu SQL WHERE IN (tránh N+1 query).
+ */
+function fetchOrderItemsMap(PDO $conn, array $orders): array
+{
+    if (empty($orders)) {
+        return [];
+    }
+    $ids          = array_map(fn($o) => (int)$o['order_id'], $orders);
+    $placeholders = implode(',', array_fill(0, count($ids), '?'));
+    $stmt         = $conn->prepare("
+        SELECT oi.*, b.title, b.image_url, b.author
+        FROM order_items oi
+        LEFT JOIN books b ON oi.book_id = b.book_id
+        WHERE oi.order_id IN ({$placeholders})
+        ORDER BY oi.item_id ASC
+    ");
+    $stmt->execute($ids);
+
+    $map = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $map[(int)$row['order_id']][] = $row;
+    }
+    return $map;
+}
+
+/**
+ * Áp dụng số tiền vừa nhận vào 1 đơn hàng ĐÃ ĐƯỢC KHÓA DÒNG (FOR UPDATE).
+ * Xử lý đầy đủ 5 nhánh nghiệp vụ:
+ *  1) Đơn đã hủy nhưng khách vẫn chuyển -> đưa 100% vào CHO_HOAN_TIEN.
+ *  2) Đơn đã thanh toán/đang giao/hoàn tất -> cộng phần chuyển thêm vào CHO_HOAN_TIEN.
+ *  3) Lũy kế < cần thu -> 'Thanh toán thiếu' (mã QR tự cập nhật phần thiếu).
+ *  4) Lũy kế == cần thu -> Khớp đủ 100% -> tự xác nhận 'Đã thanh toán'.
+ *  5) Lũy kế > cần thu -> Tự xác nhận 'Đã thanh toán' + đưa phần dư vào CHO_HOAN_TIEN.
+ */
+function applyPaymentAmountToLockedOrder(PDO $conn, array $order, float $amount): array
+{
+    $orderId   = (int)$order['order_id'];
+    $code      = $order['order_code'];
+    $expected  = (float)$order['final_amount'];
+    $prevPaid  = (float)($order['paid_amount'] ?? 0);
+    $curStatus = $order['payment_status'];
+
+    // Nhánh 1: Đơn đã hủy trước đó
+    if ($curStatus === 'Đã hủy') {
+        $newPaid = $prevPaid + $amount;
+        $conn->prepare("UPDATE orders SET paid_amount = ?, overpaid_amount = ?, refund_status = 'CHO_HOAN_TIEN' WHERE order_id = ?")
+             ->execute([$newPaid, $newPaid, $orderId]);
+        return [
+            'match_status'  => 'CHUYEN_SAU_HUY',
+            'note'          => "Đơn #{$code} đã bị hủy trước đó; khách chuyển thêm " . formatVND($amount) . " → tổng " . formatVND($newPaid) . " đã đưa vào danh sách CHỜ HOÀN TIỀN.",
+            'order_updated' => false,
+            'paid_amount'   => $newPaid,
+            'remaining'     => 0.0,
+            'overpaid'      => $newPaid,
+            'refund_status' => 'CHO_HOAN_TIEN',
+        ];
+    }
+
+    // Nhánh 2: Đơn đã xác nhận thanh toán trước đó
+    if (in_array($curStatus, ['Đã thanh toán', 'Đang giao', 'Hoàn tất'], true)) {
+        $effectivePrev = max($prevPaid, $expected);
+        $newPaid       = $effectivePrev + $amount;
+        $surplus       = max(0.0, $newPaid - $expected);
+        $conn->prepare("UPDATE orders SET paid_amount = ?, overpaid_amount = ?, refund_status = 'CHO_HOAN_TIEN' WHERE order_id = ?")
+             ->execute([$newPaid, $surplus, $orderId]);
+        return [
+            'match_status'  => 'DA_THANH_TOAN_TRUOC',
+            'note'          => "Đơn #{$code} đã ở trạng thái '{$curStatus}'; khách chuyển thêm " . formatVND($amount) . " → tổng tiền thừa cần hoàn: " . formatVND($surplus) . ".",
+            'order_updated' => false,
+            'paid_amount'   => $newPaid,
+            'remaining'     => 0.0,
+            'overpaid'      => $surplus,
+            'refund_status' => 'CHO_HOAN_TIEN',
+        ];
+    }
+
+    // Nhánh 3-5: Đơn đang chờ thanh toán / Thanh toán thiếu / COD -> cộng dồn lũy kế
+    $newPaid = $prevPaid + $amount;
+
+    if ($newPaid < $expected) {
+        $remaining = $expected - $newPaid;
+        $conn->prepare("UPDATE orders SET paid_amount = ?, payment_status = 'Thanh toán thiếu' WHERE order_id = ?")
+             ->execute([$newPaid, $orderId]);
+        $prefix = ($prevPaid > 0) ? "Nhận bổ sung " . formatVND($amount) . " — " : "";
+        return [
+            'match_status'  => 'THIEU_TIEN',
+            'note'          => $prefix . "Lũy kế nhận " . formatVND($newPaid) . " / cần " . formatVND($expected)
+                             . " (còn thiếu " . formatVND($remaining) . "). Mã QR bù đã tự cập nhật đúng phần thiếu.",
+            'order_updated' => true,
+            'paid_amount'   => $newPaid,
+            'remaining'     => $remaining,
+            'overpaid'      => 0.0,
+            'refund_status' => $order['refund_status'] ?? 'NONE',
+        ];
+    }
+
+    if ($newPaid > $expected) {
+        $surplus = $newPaid - $expected;
+        $conn->prepare("UPDATE orders SET paid_amount = ?, overpaid_amount = ?, refund_status = 'CHO_HOAN_TIEN', payment_status = 'Đã thanh toán' WHERE order_id = ?")
+             ->execute([$newPaid, $surplus, $orderId]);
+        return [
+            'match_status'  => 'DU_TIEN',
+            'note'          => "Đã tự động xác nhận Đã thanh toán đơn #{$code} (lũy kế nhận " . formatVND($newPaid) . " / cần " . formatVND($expected)
+                             . "); khách chuyển thừa " . formatVND($surplus) . " — Đã chuyển sang danh sách CHỜ HOÀN TIỀN.",
+            'order_updated' => true,
+            'paid_amount'   => $newPaid,
+            'remaining'     => 0.0,
+            'overpaid'      => $surplus,
+            'refund_status' => 'CHO_HOAN_TIEN',
+        ];
+    }
+
+    // Khớp đủ 100% (thanh toán 1 lần hoặc chuyển bù đủ)
+    $conn->prepare("UPDATE orders SET paid_amount = ?, overpaid_amount = 0, payment_status = 'Đã thanh toán' WHERE order_id = ?")
+         ->execute([$newPaid, $orderId]);
+    $note = ($prevPaid > 0)
+        ? "Khách đã chuyển bù đủ 100% đơn #{$code} (lũy kế " . formatVND($newPaid) . " / " . formatVND($expected) . ") — Tự động xác nhận Đã thanh toán."
+        : "Khớp chính xác mã đơn #{$code} và số tiền " . formatVND($expected) . ".";
+
+    return [
+        'match_status'  => 'KHOP_THANH_TOAN',
+        'note'          => $note,
+        'order_updated' => true,
+        'paid_amount'   => $newPaid,
+        'remaining'     => 0.0,
+        'overpaid'      => 0.0,
+        'refund_status' => $order['refund_status'] ?? 'NONE',
+    ];
+}
+
+/**
+ * Đối soát 1 giao dịch chuyển khoản vào tài khoản (Lũy đẳng theo UNIQUE gateway_tx_id — BR-07).
+ * Quy trình 3 bước trong PDO Transaction:
+ *   1) Kiểm tra trùng mã giao dịch ngân hàng (chống Webhook gửi lặp).
+ *   2) Dùng Regex bóc mã DBTxxxxxx và khóa dòng đơn hàng FOR UPDATE để cộng dồn Thiếu/Đủ/Thừa.
+ *   3) Ghi nhật ký bất biến vào sổ cái payment_transactions và COMMIT.
+ */
+function reconcileIncomingTransfer(PDO $conn, array $tx): array
+{
+    $gatewayTxId = trim((string)($tx['gateway_tx_id'] ?? ''));
+    $gatewayName = strtoupper(trim((string)($tx['gateway_name'] ?? 'SELF_HOSTED')));
+    $amount      = (float)($tx['transfer_amount'] ?? 0);
+    $content     = trim((string)($tx['transfer_content'] ?? ''));
+    $bankAccount = trim((string)($tx['bank_account'] ?? PAYMENT_ACCOUNT_NO));
+    $txTime      = trim((string)($tx['transfer_time'] ?? date('Y-m-d H:i:s')));
+    $rawPayload  = isset($tx['raw_payload']) ? (string)$tx['raw_payload'] : json_encode($tx, JSON_UNESCAPED_UNICODE);
+
+    if ($gatewayTxId === '' || $amount <= 0) {
+        return ['ok' => false, 'code' => 400, 'message' => 'Thiếu mã giao dịch ngân hàng (gateway_tx_id) hoặc số tiền không hợp lệ.'];
+    }
+
+    $ts            = strtotime($txTime);
+    $formattedTime = $ts ? date('Y-m-d H:i:s', $ts) : date('Y-m-d H:i:s');
+
+    $conn->beginTransaction();
+    try {
+        // Bước 1: Kiểm tra tính lũy đẳng (idempotency) — mỗi gateway_tx_id chỉ đối soát đúng 1 lần
+        $dupStmt = $conn->prepare("SELECT tx_id, order_id, extracted_order_code FROM payment_transactions WHERE gateway_tx_id = ? LIMIT 1");
+        $dupStmt->execute([$gatewayTxId]);
+        if ($existing = $dupStmt->fetch()) {
+            $conn->rollBack();
+            return [
+                'ok'           => true,
+                'duplicate'    => true,
+                'tx_id'        => (int)$existing['tx_id'],
+                'order_code'   => $existing['extracted_order_code'],
+                'match_status' => 'TRUNG_GIAO_DICH',
+                'message'      => "Giao dịch {$gatewayTxId} đã được ghi nhận trước đó (bỏ qua xử lý trùng).",
+            ];
+        }
+
+        // Bước 2: Bóc tách mã đơn DBT + 6 chữ số bằng Regex
+        $extractedCode = null;
+        if (preg_match('/\b(DBT\d{6})\b/i', $content, $m)) {
+            $extractedCode = strtoupper($m[1]);
+        }
+
+        $orderId      = null;
+        $matchStatus  = 'KHONG_KHOP_MA';
+        $note         = 'Không tìm thấy mã đơn hàng hợp lệ (DBTxxxxxx) trong nội dung chuyển khoản.';
+        $orderUpdated = false;
+        $paidAmount   = 0.0;
+        $remaining    = 0.0;
+        $overpaid     = 0.0;
+        $refundStatus = 'NONE';
+
+        if ($extractedCode !== null) {
+            $ordStmt = $conn->prepare("
+                SELECT order_id, order_code, final_amount, paid_amount, overpaid_amount, refund_status, payment_status
+                FROM orders
+                WHERE order_code = ?
+                FOR UPDATE
+            ");
+            $ordStmt->execute([$extractedCode]);
+            $order = $ordStmt->fetch();
+
+            if (!$order) {
+                $matchStatus = 'KHONG_KHOP_MA';
+                $note        = "Mã {$extractedCode} trong nội dung chuyển khoản không tồn tại trong bảng orders.";
+            } else {
+                $orderId      = (int)$order['order_id'];
+                $applied      = applyPaymentAmountToLockedOrder($conn, $order, $amount);
+                $matchStatus  = $applied['match_status'];
+                $note         = $applied['note'];
+                $orderUpdated = $applied['order_updated'];
+                $paidAmount   = $applied['paid_amount'];
+                $remaining    = $applied['remaining'];
+                $overpaid     = $applied['overpaid'];
+                $refundStatus = $applied['refund_status'];
+            }
+        }
+
+        // Bước 3: Ghi sổ cái dòng tiền vào payment_transactions
+        $ins = $conn->prepare("
+            INSERT INTO payment_transactions
+                (gateway_tx_id, gateway_name, order_id, extracted_order_code, transfer_amount, transfer_content, bank_account, transfer_time, match_status, note, raw_payload)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ");
+        $ins->execute([
+            $gatewayTxId, $gatewayName, $orderId, $extractedCode, $amount,
+            $content, $bankAccount, $formattedTime, $matchStatus, $note, $rawPayload,
+        ]);
+        $txId = (int)$conn->lastInsertId();
+
+        $conn->commit();
+        return [
+            'ok'               => true,
+            'duplicate'        => false,
+            'tx_id'            => $txId,
+            'order_id'         => $orderId,
+            'order_code'       => $extractedCode,
+            'order_updated'    => $orderUpdated,
+            'match_status'     => $matchStatus,
+            'paid_amount'      => $paidAmount,
+            'remaining_amount' => $remaining,
+            'overpaid_amount'  => $overpaid,
+            'refund_status'    => $refundStatus,
+            'message'          => $note,
+        ];
+    } catch (Exception $e) {
+        if ($conn->inTransaction()) {
+            $conn->rollBack();
+        }
+        return ['ok' => false, 'code' => 500, 'message' => 'Lỗi đối soát giao dịch: ' . $e->getMessage()];
+    }
+}

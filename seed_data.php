@@ -32,7 +32,11 @@ try {
         "ALTER TABLE books ADD COLUMN IF NOT EXISTS dimensions VARCHAR(50) DEFAULT '14 x 20.5 cm'",
         "ALTER TABLE books ADD COLUMN IF NOT EXISTS weight INT DEFAULT 350",
         "ALTER TABLE promotions ADD COLUMN IF NOT EXISTS first_order_only TINYINT(1) DEFAULT 0",
-        "ALTER TABLE orders ADD COLUMN IF NOT EXISTS user_id INT NULL"
+        "ALTER TABLE orders ADD COLUMN IF NOT EXISTS user_id INT NULL",
+        "ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_amount DECIMAL(18,0) NOT NULL DEFAULT 0",
+        "ALTER TABLE orders ADD COLUMN IF NOT EXISTS overpaid_amount DECIMAL(18,0) NOT NULL DEFAULT 0",
+        "ALTER TABLE orders ADD COLUMN IF NOT EXISTS refund_status VARCHAR(30) NOT NULL DEFAULT 'NONE'",
+        "ALTER TABLE orders ADD COLUMN IF NOT EXISTS refund_note VARCHAR(300) DEFAULT ''"
     ];
     foreach ($alterStatements as $sql) {
         try { $conn->exec($sql); } catch (PDOException $e) {}

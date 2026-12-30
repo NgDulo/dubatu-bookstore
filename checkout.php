@@ -1,5 +1,16 @@
 <?php
-// File: checkout.php — Xác nhận giao hàng & Thanh toán VietQR / COD (Transaction ACID + ksort chống deadlock)
+// =============================================================================
+// File: checkout.php
+// Vai trò: Xác nhận giao hàng, Đặt hàng nguyên tử ACID & Thanh toán QR / COD.
+// Luồng 6 bước khi bấm "Xác nhận đặt hàng":
+//   1) Tiền kiểm tra CSRF, SĐT regex, phương thức & có món đang tích chọn.
+//   2) Sắp xếp tăng dần book_id bằng ksort() để chống Deadlock (BR-04).
+//   3) Mở Transaction + khóa dòng SELECT ... FOR UPDATE chống bán vượt tồn kho (NFR-01).
+//   4) Chốt giá máy chủ (BR-01) & kiểm tra lại voucher bằng evaluatePromotion() (BR-02, BR-03).
+//   5) Sinh mã đơn DBTxxxxxx (BR-05), lưu orders/order_items, trừ stock & COMMIT.
+//   6) Chỉ xóa các món đã đặt khỏi giỏ hàng (giữ lại món chưa chọn).
+// Ánh xạ báo cáo: FR-05, FR-06, BR-01..BR-05, NFR-01, NFR-02.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
 
 refreshCartItemsFromDb($conn);
@@ -18,13 +29,13 @@ $user         = currentUser();
 $formName    = $user['full_name'] ?? '';
 $formPhone   = $user['phone'] ?? '';
 $formAddress = $user['address'] ?? '';
-$formMethod  = 'VIETQR';
+$formMethod  = 'BANK_QR';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $formName      = trim($_POST['customer_name'] ?? '');
     $formPhone     = trim($_POST['customer_phone'] ?? '');
     $formAddress   = trim($_POST['customer_address'] ?? '');
-    $formMethod    = strtoupper(trim($_POST['payment_method'] ?? 'VIETQR'));
+    $formMethod    = strtoupper(trim($_POST['payment_method'] ?? 'BANK_QR'));
     $selectedItems = getSelectedCartItems();
 
     if (!verifyCsrfToken()) {
@@ -33,10 +44,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $errorMsg = "Vui lòng điền đầy đủ họ tên, số điện thoại, địa chỉ nhận hàng và chọn ít nhất 1 sản phẩm.";
     } elseif (!preg_match('/^[0-9+\-\s]{8,15}$/', $formPhone)) {
         $errorMsg = "Số điện thoại chưa hợp lệ (cần từ 8–15 chữ số).";
-    } elseif (!in_array($formMethod, ['VIETQR', 'COD'], true)) {
+    } elseif (!in_array($formMethod, ['BANK_QR', 'VIETQR', 'COD'], true)) {
         $errorMsg = "Phương thức thanh toán không hợp lệ.";
     } else {
-        // Sắp xếp tăng dần theo book_id trước khi khóa dòng SELECT ... FOR UPDATE nhằm tránh deadlock (NFR-03)
+        // Sắp xếp tăng dần theo book_id trước khi khóa dòng SELECT ... FOR UPDATE nhằm tránh Deadlock (BR-04)
         $orderedItems = [];
         foreach ($selectedItems as $item) {
             $orderedItems[(int)$item['book_id']] = $item;
@@ -45,7 +56,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $conn->beginTransaction();
         try {
-            // 1. Đọc lại giá và khóa tồn kho từ CSDL (BR-01, BR-04, NFR-04)
+            // 1. Đọc lại giá và khóa tồn kho từ CSDL (BR-01, BR-04, NFR-01)
             $subTotal = 0;
             $verifiedItems = [];
             $lockStmt = $conn->prepare("SELECT book_id, title, discount_price, stock, image_url FROM books WHERE book_id = ? FOR UPDATE");
@@ -69,27 +80,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ];
             }
 
-            // 2. Xác thực và tính lại mã giảm giá hoàn toàn phía máy chủ (BR-02, BR-03, BR-08)
+            // 2. Xác thực và tính lại mã giảm giá hoàn toàn phía máy chủ (BR-02, BR-03)
             $promoCode      = $_SESSION['applied_voucher']['code'] ?? null;
             $discountAmount = 0;
             if ($promoCode) {
-                $pStmt = $conn->prepare("SELECT * FROM promotions WHERE promo_code = ? AND is_active = 1 AND end_date >= CURDATE()");
-                $pStmt->execute([$promoCode]);
-                $promo = $pStmt->fetch();
-                if ($promo && $subTotal >= (float)$promo['min_order_value']) {
-                    if (!empty($promo['first_order_only'])) {
-                        $chkSql = "SELECT COUNT(*) FROM orders WHERE (customer_phone = ?" . ($user ? " OR user_id = ?" : "") . ") AND payment_status != 'Đã hủy'";
-                        $chkStmt = $conn->prepare($chkSql);
-                        $chkStmt->execute($user ? [$formPhone, $user['user_id']] : [$formPhone]);
-                        if ((int)$chkStmt->fetchColumn() > 0) {
-                            unset($_SESSION['applied_voucher']);
-                            throw new Exception("Mã {$promoCode} chỉ áp dụng cho đơn hàng đầu tiên (số điện thoại hoặc tài khoản này đã từng đặt hàng). Hệ thống đã gỡ mã, vui lòng kiểm tra lại tổng tiền và xác nhận đặt hàng.");
-                        }
-                    }
-                    $discountAmount = round($subTotal * ($promo['discount_percent'] / 100));
-                    if ($discountAmount > (float)$promo['max_discount']) {
-                        $discountAmount = (float)$promo['max_discount'];
-                    }
+                $promoCheck = evaluatePromotion($conn, $promoCode, (float)$subTotal, $formPhone, $user ? (int)$user['user_id'] : null);
+                if ($promoCheck['ok']) {
+                    $discountAmount = $promoCheck['discount'];
+                    $promoCode      = $promoCheck['promo']['promo_code'];
+                } elseif (($promoCheck['reason'] ?? '') === 'first_order_used') {
+                    unset($_SESSION['applied_voucher']);
+                    throw new Exception($promoCheck['message'] . ' Hệ thống đã gỡ mã, vui lòng kiểm tra lại tổng tiền và xác nhận đặt hàng.');
                 } else {
                     $promoCode = null;
                 }
@@ -97,8 +98,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $finalAmount = max(0, $subTotal - $discountAmount);
             $orderCode   = generateUniqueOrderCode($conn);
-            $vietqrUrl   = ($formMethod === 'VIETQR') ? buildVietQrUrl($finalAmount, $orderCode) : null;
-            $status      = ($formMethod === 'VIETQR') ? 'Chờ quét VietQR' : 'Thanh toán COD';
+            $isQrMethod  = in_array($formMethod, ['BANK_QR', 'VIETQR'], true);
+            $vietqrUrl   = $isQrMethod ? buildVietQrUrl($finalAmount, $orderCode) : null;
+            $status      = $isQrMethod ? 'Chờ thanh toán QR' : 'Thanh toán COD';
 
             // 3. Lưu orders, order_items và trừ tồn kho / cộng lượt bán
             $stmt = $conn->prepare("
@@ -160,17 +162,13 @@ if (!$orderSuccess) {
         $subTotal += $item['price'] * $item['qty'];
     }
 }
-$discountAmount = 0;
+$discountAmount   = 0;
 $appliedCodeLabel = '';
-if (!$orderSuccess && !empty($_SESSION['applied_voucher'])) {
-    $vCode = $_SESSION['applied_voucher']['code'];
-    $pCheck = $conn->prepare("SELECT * FROM promotions WHERE promo_code = ? AND is_active = 1 AND end_date >= CURDATE()");
-    $pCheck->execute([$vCode]);
-    if ($pr = $pCheck->fetch()) {
-        if ($subTotal >= (float)$pr['min_order_value']) {
-            $discountAmount = min((float)$pr['max_discount'], round($subTotal * ($pr['discount_percent'] / 100)));
-            $appliedCodeLabel = $pr['promo_code'];
-        }
+if (!$orderSuccess && !empty($_SESSION['applied_voucher']['code'])) {
+    $previewCheck = evaluatePromotion($conn, $_SESSION['applied_voucher']['code'], (float)$subTotal, $formPhone, $user ? (int)$user['user_id'] : null);
+    if ($previewCheck['ok']) {
+        $discountAmount   = $previewCheck['discount'];
+        $appliedCodeLabel = $previewCheck['promo']['promo_code'];
     }
 }
 $finalAmount = max(0, $subTotal - $discountAmount);
@@ -236,28 +234,30 @@ require_once __DIR__ . '/header.php';
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <!-- Cột trái: Thông tin chuyển khoản VietQR hoặc COD -->
                 <div class="lg:col-span-6 space-y-4">
-                    <?php if ($orderData['method'] === 'VIETQR'): ?>
+                    <?php if (in_array($orderData['method'], ['BANK_QR', 'VIETQR'], true)): ?>
                         <div class="bg-paper border border-sand rounded-xl p-5 text-center space-y-4">
                             <div>
-                                <h3 class="font-serif-editorial font-bold text-base text-ink">Quét mã VietQR MB Bank</h3>
+                                <h3 class="font-serif-editorial font-bold text-base text-ink">Quét mã QR chuyển khoản</h3>
                                 <p class="text-xs text-stone-500 mt-0.5">Mở ứng dụng ngân hàng bất kỳ, quét mã để tự động điền đúng số tiền và nội dung.</p>
                             </div>
 
-                            <!-- Trạng thái đối soát dòng tiền tự động (polling 5 giây/lần) -->
+                            <!-- Trạng thái đối soát dòng tiền tự động (polling 5 giây/lần: Chờ / Chuyển thiếu + QR bù / Đủ / Chuyển thừa) -->
                             <div id="livePayStatusBanner"
                                  class="text-xs px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-center justify-center gap-2 font-medium">
-                                <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-                                <span>Đang chờ hệ thống tự động đối soát giao dịch chuyển khoản...</span>
+                                <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"></span>
+                                <span>Đang chờ hệ thống tự động kiểm tra biến động số dư (tự làm mới mỗi 5 giây)...</span>
                             </div>
 
+                            <!-- Khối tiến độ thanh toán lũy kế / lịch sử tiền vào (hiện tự động khi có giao dịch thiếu hoặc thừa) -->
+                            <div id="livePayProgressBox" class="hidden text-xs text-left bg-white border border-sand rounded-xl p-3.5 space-y-2"></div>
+
                             <div class="p-3 bg-white border border-sand rounded-xl inline-block shadow-xs">
-                                <img src="<?= htmlspecialchars($orderData['vietqr_url']) ?>"
-                                     alt="VietQR MB Bank <?= htmlspecialchars($orderData['acc_no']) ?>"
-                                     onerror="this.style.display='none';document.getElementById('qrFallbackNotice').classList.remove('hidden');"
-                                     class="w-60 h-auto rounded-lg mx-auto">
-                                <div id="qrFallbackNotice" class="hidden p-4 text-xs text-stone-600 max-w-[230px]">
-                                    <i class="fa-solid fa-wifi text-amber-600 text-lg mb-2 block"></i>
-                                    Không tải được ảnh VietQR trực tuyến. Bạn vui lòng chuyển khoản thủ công theo thông tin bên dưới.
+                                <img id="checkoutQrImg"
+                                     src="<?= htmlspecialchars($orderData['vietqr_url']) ?>"
+                                     alt="Mã QR thanh toán #<?= htmlspecialchars($orderData['order_code']) ?>"
+                                     class="w-60 h-60 rounded-lg mx-auto">
+                                <div id="qrModeCaption" class="text-[11px] text-stone-500 mt-2 font-medium">
+                                    Số tiền trong mã QR: <strong id="qrCaptionAmount" class="text-terracotta"><?= formatVND($orderData['final_amount']) ?></strong>
                                 </div>
                             </div>
 
@@ -278,10 +278,10 @@ require_once __DIR__ . '/header.php';
                                     </span>
                                 </div>
                                 <div class="flex justify-between items-center gap-2">
-                                    <span class="text-stone-500">Số tiền chính xác:</span>
+                                    <span id="qrAmountLabel" class="text-stone-500">Số tiền chính xác:</span>
                                     <span class="inline-flex items-center gap-1.5">
-                                        <strong class="text-terracotta text-sm"><?= formatVND($orderData['final_amount']) ?></strong>
-                                        <button type="button" onclick="copyTextValue('<?= (int)round($orderData['final_amount']) ?>', 'số tiền')" class="no-print text-stone-400 hover:text-forest"><i class="fa-regular fa-copy"></i></button>
+                                        <strong id="qrAmountValue" class="text-terracotta text-sm"><?= formatVND($orderData['final_amount']) ?></strong>
+                                        <button id="qrAmountCopyBtn" type="button" data-copy-val="<?= (int)round($orderData['final_amount']) ?>" onclick="copyTextValue(this.dataset.copyVal, 'số tiền')" class="no-print text-stone-400 hover:text-forest"><i class="fa-regular fa-copy"></i></button>
                                     </span>
                                 </div>
                                 <div class="flex justify-between items-center gap-2 pt-2 border-t border-sand">
@@ -292,6 +292,14 @@ require_once __DIR__ . '/header.php';
                                     </span>
                                 </div>
                             </div>
+
+                            <div class="no-print flex items-center justify-between gap-2 text-[11px] text-stone-500 px-1">
+                                <span><i class="fa-solid fa-lock text-forest mr-1"></i>Tự động đối soát biến động số dư</span>
+                                <button type="button" id="manualCheckBtn" onclick="window.__dubatuCheckOrderNow && window.__dubatuCheckOrderNow()"
+                                        class="text-forest hover:underline font-semibold shrink-0">
+                                    <i class="fa-solid fa-rotate mr-1"></i>Kiểm tra ngay
+                                </button>
+                            </div>
                         </div>
 
                         <script>
@@ -299,7 +307,44 @@ require_once __DIR__ . '/header.php';
                                 const code  = <?= json_encode($orderData['order_code']) ?>;
                                 const phone = <?= json_encode($orderData['customer_phone']) ?>;
                                 const banner = document.getElementById('livePayStatusBanner');
+                                const progressBox = document.getElementById('livePayProgressBox');
+                                const qrImg = document.getElementById('checkoutQrImg');
+                                const qrCaptionAmount = document.getElementById('qrCaptionAmount');
+                                const qrAmountLabel = document.getElementById('qrAmountLabel');
+                                const qrAmountValue = document.getElementById('qrAmountValue');
+                                const qrAmountCopyBtn = document.getElementById('qrAmountCopyBtn');
                                 let stopped = false;
+                                let lastPaidSeen = -1;
+
+                                function fmtVnd(n) {
+                                    return Math.round(n).toLocaleString('vi-VN') + 'đ';
+                                }
+
+                                function renderTxBox(data) {
+                                    if (!progressBox) return;
+                                    const txs = data.transactions || [];
+                                    if (!txs.length && data.reconcile_state === 'WAITING') {
+                                        progressBox.classList.add('hidden');
+                                        return;
+                                    }
+                                    progressBox.classList.remove('hidden');
+                                    let html = '<div class="flex justify-between font-semibold text-ink"><span>Đã nhận lũy kế:</span><span class="text-forest">' + fmtVnd(data.paid_amount) + ' / ' + fmtVnd(data.final_amount) + '</span></div>';
+                                    if (data.remaining_amount > 0) {
+                                        html += '<div class="flex justify-between font-semibold text-orange-700"><span>Số tiền còn thiếu cần chuyển bù:</span><span>' + fmtVnd(data.remaining_amount) + '</span></div>';
+                                    }
+                                    if (data.overpaid_amount > 0) {
+                                        const refLabel = data.refund_status === 'DA_HOAN_TIEN' ? 'Đã hoàn tiền' : 'Chờ CSKH hoàn lại';
+                                        html += '<div class="flex justify-between font-semibold text-sky-700"><span>Số tiền chuyển thừa (' + refLabel + '):</span><span>' + fmtVnd(data.overpaid_amount) + '</span></div>';
+                                    }
+                                    if (txs.length) {
+                                        html += '<div class="pt-2 border-t border-sand/80 space-y-1 text-[11px] text-stone-600">';
+                                        txs.forEach((tx, idx) => {
+                                            html += '<div class="flex justify-between"><span>Lần ' + (idx + 1) + ' (' + tx.gateway_tx_id + ')</span><strong class="text-forest">+' + fmtVnd(tx.transfer_amount) + '</strong></div>';
+                                        });
+                                        html += '</div>';
+                                    }
+                                    progressBox.innerHTML = html;
+                                }
 
                                 async function checkNow() {
                                     if (stopped) return;
@@ -307,13 +352,37 @@ require_once __DIR__ . '/header.php';
                                         const res = await fetch('order_status.php?order_code=' + encodeURIComponent(code) + '&phone=' + encodeURIComponent(phone));
                                         if (!res.ok) return;
                                         const data = await res.json();
-                                        if (data.ok && data.is_paid) {
+                                        if (!data.ok) return;
+
+                                        renderTxBox(data);
+
+                                        if (data.reconcile_state === 'PAID') {
                                             stopped = true;
                                             banner.className = 'text-xs px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex items-center justify-center gap-2 font-semibold';
-                                            banner.innerHTML = '<i class="fa-solid fa-circle-check text-emerald-600"></i><span>Thanh toán VietQR đã được đối soát &amp; xác nhận tự động!</span>';
+                                            banner.innerHTML = '<i class="fa-solid fa-circle-check text-emerald-600"></i><span>Thanh toán đã được đối soát &amp; xác nhận tự động (đủ 100%)!</span>';
+                                        } else if (data.reconcile_state === 'OVERPAID') {
+                                            stopped = true;
+                                            banner.className = 'text-xs px-3.5 py-2.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-900 flex items-center justify-center gap-2 font-semibold text-left';
+                                            banner.innerHTML = '<i class="fa-solid fa-circle-info text-sky-600 shrink-0"></i><span>Đã xác nhận thanh toán! Bạn chuyển thừa ' + fmtVnd(data.overpaid_amount) + ' — DUBATU đã ghi nhận yêu cầu hoàn lại tiền thừa.</span>';
+                                        } else if (data.reconcile_state === 'PARTIAL_PAID') {
+                                            banner.className = 'text-xs px-3.5 py-2.5 rounded-xl bg-orange-50 border border-orange-300 text-orange-900 flex items-center justify-center gap-2 font-semibold text-left';
+                                            banner.innerHTML = '<i class="fa-solid fa-triangle-exclamation text-orange-600 shrink-0"></i><span>Bạn đã chuyển thiếu ' + fmtVnd(data.remaining_amount) + '! Mã QR bên dưới đã tự cập nhật đúng phần còn thiếu để bạn quét bù.</span>';
+                                            if (lastPaidSeen !== data.paid_amount) {
+                                                lastPaidSeen = data.paid_amount;
+                                                if (qrImg && data.qr_url) qrImg.src = data.qr_url;
+                                                if (qrCaptionAmount) qrCaptionAmount.textContent = fmtVnd(data.remaining_amount) + ' (chuyển bù)';
+                                                if (qrAmountLabel) qrAmountLabel.textContent = 'Số tiền còn thiếu cần bù:';
+                                                if (qrAmountValue) qrAmountValue.textContent = fmtVnd(data.remaining_amount);
+                                                if (qrAmountCopyBtn) qrAmountCopyBtn.dataset.copyVal = String(Math.round(data.remaining_amount));
+                                            }
+                                        } else if (data.reconcile_state === 'CANCELLED') {
+                                            stopped = true;
+                                            banner.className = 'text-xs px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-center justify-center gap-2 font-semibold';
+                                            banner.innerHTML = '<i class="fa-solid fa-ban text-rose-600"></i><span>Đơn hàng đã bị hủy.</span>';
                                         }
                                     } catch (e) {}
                                 }
+                                window.__dubatuCheckOrderNow = checkNow;
                                 setInterval(checkNow, 5000);
                             })();
                         </script>
@@ -445,15 +514,15 @@ require_once __DIR__ . '/header.php';
 
                     <div class="space-y-3 text-xs">
                         <label class="flex items-start gap-3.5 p-4 rounded-xl border cursor-pointer transition hover:border-forest has-[:checked]:border-forest has-[:checked]:bg-forest-soft/40 border-sand">
-                            <input type="radio" name="payment_method" value="VIETQR" <?= $formMethod === 'VIETQR' ? 'checked' : '' ?>
+                            <input type="radio" name="payment_method" value="BANK_QR" <?= in_array($formMethod, ['BANK_QR', 'VIETQR'], true) ? 'checked' : '' ?>
                                    class="mt-1 accent-[#1B4332]">
                             <div class="flex-1">
                                 <div class="flex items-center justify-between gap-2">
-                                    <span class="font-semibold text-sm text-ink">Chuyển khoản nhanh VietQR NAPAS 24/7</span>
+                                    <span class="font-semibold text-sm text-ink">Chuyển khoản nhanh bằng mã QR</span>
                                     <span class="px-2 py-0.5 rounded bg-forest-soft text-forest text-[10px] font-semibold">Khuyên dùng</span>
                                 </div>
                                 <p class="text-stone-500 mt-1 leading-relaxed">
-                                    Hệ thống tự tạo mã QR MB Bank (<span class="font-mono-code"><?= VIETQR_ACCOUNT_NO ?></span>) điền sẵn số tiền và nội dung chuyển khoản sau khi đặt hàng.
+                                    Hệ thống tạo mã QR điền sẵn số tiền và nội dung chuyển khoản, tự động đối soát khi tiền vào.
                                 </p>
                             </div>
                         </label>

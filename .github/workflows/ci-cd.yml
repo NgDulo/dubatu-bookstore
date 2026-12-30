@@ -55,26 +55,61 @@ jobs:
           curl -sf http://localhost:8080/api.php?action=init > /tmp/api.json
           python3 -c "import json; d=json.load(open('/tmp/api.json')); assert d['status']=='success' and len(d['books'])==140, len(d.get('books',[]))"
 
-          # 3. .htaccess blocks config/db.php (403)
+          # 3. .htaccess blocks internal directories (config/, lib/, admin/) with 403
           STATUS_CFG=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/config/db.php)
           test "$STATUS_CFG" -eq 403
+          STATUS_LIB=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/lib/LocalQr.php)
+          test "$STATUS_LIB" -eq 403
+          STATUS_ADM=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/admin/actions.php)
+          test "$STATUS_ADM" -eq 403
+
+          # 3b. Admin Portal is strictly separated from Storefront
+          STATUS_ADMIN_REDIR=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/admin.php)
+          test "$STATUS_ADMIN_REDIR" -eq 302
+          curl -sI http://localhost:8080/admin.php | grep -qi "admin_login.php"
+          STATUS_ADMIN_LOGIN=$(curl -s -o /tmp/admin_login.html -w "%{http_code}" http://localhost:8080/admin_login.php)
+          test "$STATUS_ADMIN_LOGIN" -eq 200
+          ! grep -q "headerCartCount" /tmp/admin_login.html
 
           # 4. Webhook rejects missing secret (401)
           STATUS_WH_UNAUTH=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8080/webhook_payment.php -H "Content-Type: application/json" -d '{}')
           test "$STATUS_WH_UNAUTH" -eq 401
 
-          # 5. Webhook accepts valid secret & enforces idempotency (TRUNG_GIAO_DICH on replay)
+          # 5. Create order via REST API (BANK_QR) -> returns self-hosted local QR SVG
+          curl -sf -X POST http://localhost:8080/api.php?action=create_order \
+            -H "Content-Type: application/json" \
+            -H "X-Api-Key: DUBATU-PARTNER-2026" \
+            -d '{"customer_name":"CI Test","customer_phone":"0909000111","customer_address":"Hai Phong","payment_method":"BANK_QR","items":[{"book_id":1,"qty":2}]}' > /tmp/ord.json
+          python3 -c "import json; d=json.load(open('/tmp/ord.json')); assert d['status']=='success' and 'qr_image.php' in d['qr_url'] and 'img.vietqr.io' not in d['qr_url'] and d['qr_mode']=='SELF_HOSTED_EMV_NAPAS'"
+          QR_URL=$(python3 -c "import json; print(json.load(open('/tmp/ord.json'))['qr_url'])")
+          ORDER_CODE=$(python3 -c "import json; print(json.load(open('/tmp/ord.json'))['order_code'])")
+          curl -sf "$QR_URL" | grep -q "<svg"
+
+          # 6. Underpayment -> PARTIAL_PAID, then cumulative top-up -> PAID, then replay -> TRUNG_GIAO_DICH
           curl -sf -X POST http://localhost:8080/webhook_payment.php \
             -H "Content-Type: application/json" \
-            -H "Authorization: Apikey DUBATU-WEBHOOK-2026" \
-            -d '{"id":"CI_TEST_TX_001","gateway":"MBBank","transferType":"in","transferAmount":120000,"content":"THANH TOAN DBT999999"}' > /tmp/wh1.json
-          python3 -c "import json; d=json.load(open('/tmp/wh1.json')); assert d['success'] and d['results'][0]['match_status']=='KHONG_KHOP_MA'"
+            -H "X-Webhook-Secret: DUBATU-WEBHOOK-2026" \
+            -d "{\"id\":\"CI_UNDER_01\",\"transferType\":\"in\",\"transferAmount\":100000,\"content\":\"THANH TOAN ${ORDER_CODE}\"}" > /tmp/wh_under.json
+          python3 -c "import json; d=json.load(open('/tmp/wh_under.json')); r=d['results'][0]; assert r['match_status']=='THIEU_TIEN' and r['remaining_amount']==62000"
 
           curl -sf -X POST http://localhost:8080/webhook_payment.php \
             -H "Content-Type: application/json" \
-            -H "Authorization: Apikey DUBATU-WEBHOOK-2026" \
-            -d '{"id":"CI_TEST_TX_001","gateway":"MBBank","transferType":"in","transferAmount":120000,"content":"THANH TOAN DBT999999"}' > /tmp/wh2.json
-          python3 -c "import json; d=json.load(open('/tmp/wh2.json')); assert d['success'] and d['results'][0]['match_status']=='TRUNG_GIAO_DICH'"
+            -H "X-Webhook-Secret: DUBATU-WEBHOOK-2026" \
+            -d "{\"id\":\"CI_TOPUP_02\",\"transferType\":\"in\",\"transferAmount\":62000,\"content\":\"THANH TOAN ${ORDER_CODE}\"}" > /tmp/wh_topup.json
+          python3 -c "import json; d=json.load(open('/tmp/wh_topup.json')); r=d['results'][0]; assert r['match_status']=='KHOP_THANH_TOAN' and r['paid_amount']==162000"
+
+          curl -sf -X POST http://localhost:8080/webhook_payment.php \
+            -H "Content-Type: application/json" \
+            -H "X-Webhook-Secret: DUBATU-WEBHOOK-2026" \
+            -d "{\"id\":\"CI_TOPUP_02\",\"transferType\":\"in\",\"transferAmount\":62000,\"content\":\"THANH TOAN ${ORDER_CODE}\"}" > /tmp/wh_dup.json
+          python3 -c "import json; d=json.load(open('/tmp/wh_dup.json')); assert d['results'][0]['match_status']=='TRUNG_GIAO_DICH'"
+
+          # 7. Self-hosted raw notification overpayment -> CHO_HOAN_TIEN
+          curl -sf -X POST http://localhost:8080/webhook_payment.php \
+            -H "Content-Type: application/json" \
+            -H "X-Webhook-Secret: DUBATU-WEBHOOK-2026" \
+            -d "{\"raw_message\":\"SD TK 1042773894 +20,000VND ND: THANH TOAN ${ORDER_CODE}\"}" > /tmp/wh_over.json
+          python3 -c "import json; d=json.load(open('/tmp/wh_over.json')); r=d['results'][0]; assert r['overpaid_amount']==20000 and r['refund_status']=='CHO_HOAN_TIEN'"
 
       - name: Tear down test containers
         if: always()

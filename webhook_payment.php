@@ -1,6 +1,13 @@
 <?php
-// File: webhook_payment.php — Endpoint nhận Webhook biến động số dư ngân hàng (SePay / Casso) để đối soát dòng tiền tự động
+// =============================================================================
+// File: webhook_payment.php
+// Vai trò: Endpoint nhận biến động số dư tự động (Self-Hosted Notification/Email
+//          Forwarder, Casso hoặc SePay) để đối soát dòng tiền ngay khi tiền vào.
+// Bảo mật: Xác thực khóa bí mật bằng hash_equals() (chống Timing Attack), bỏ qua tiền ra.
+// Ánh xạ báo cáo: FR-10, BR-07, NFR-01, NFR-02.
+// =============================================================================
 require_once __DIR__ . '/config/db.php';
+require_once __DIR__ . '/lib/BankSync.php';
 
 header("Content-Type: application/json; charset=UTF-8");
 
@@ -10,21 +17,10 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     exit;
 }
 
-function getWebhookHeader($name) {
-    $target = strtolower($name);
-    if (function_exists('getallheaders')) {
-        foreach (getallheaders() as $k => $v) {
-            if (strtolower($k) === $target) return trim($v);
-        }
-    }
-    $key = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
-    return isset($_SERVER[$key]) ? trim($_SERVER[$key]) : '';
-}
-
-// Xác thực khóa bí mật Webhook từ SePay ("Authorization: Apikey <key>"), Casso ("secure-token"), hoặc "X-Webhook-Secret"
-$authHeader   = getWebhookHeader('Authorization');
-$secureToken  = getWebhookHeader('secure-token');
-$customSecret = getWebhookHeader('X-Webhook-Secret');
+// Xác thực khóa bí mật qua hàm dùng chung getHttpHeader() (hỗ trợ 3 chuẩn header)
+$authHeader   = getHttpHeader('Authorization');
+$secureToken  = getHttpHeader('secure-token');
+$customSecret = getHttpHeader('X-Webhook-Secret');
 
 $providedSecret = '';
 if ($customSecret !== '') {
@@ -49,10 +45,21 @@ if (!is_array($payload)) {
     exit;
 }
 
-// Chuẩn hóa danh sách giao dịch từ nhiều định dạng Webhook (SePay đơn lẻ hoặc Casso dạng mảng data[])
+// Chuẩn hóa danh sách giao dịch từ 3 nguồn:
+// (1) Self-Hosted Notification / Email Forwarder (raw_message) — không đi qua bên thứ 3
+// (2) Casso (mảng data[])
+// (3) SePay / Bank Open API / JSON chuẩn đơn lẻ
 $transactions = [];
-if (isset($payload['data']) && is_array($payload['data'])) {
-    // Định dạng Casso: { "error": 0, "data": [ { "id": ..., "description": ..., "amount": ..., "when": ..., "bank_sub_acc_id": ... } ] }
+
+if (!empty($payload['raw_message']) && is_string($payload['raw_message'])) {
+    $parsed = BankSync::parseRawBankNotification($payload['raw_message']);
+    if ($parsed !== null) {
+        if (!empty($payload['gateway_tx_id'])) {
+            $parsed['gateway_tx_id'] = trim((string)$payload['gateway_tx_id']);
+        }
+        $transactions[] = $parsed;
+    }
+} elseif (isset($payload['data']) && is_array($payload['data'])) {
     foreach ($payload['data'] as $item) {
         if (!is_array($item)) continue;
         $amount = (float)($item['amount'] ?? 0);
@@ -68,7 +75,6 @@ if (isset($payload['data']) && is_array($payload['data'])) {
         ];
     }
 } else {
-    // Định dạng SePay hoặc JSON chuẩn: { "id", "gateway", "transactionDate", "accountNumber", "content", "transferType", "transferAmount" }
     $transferType = strtolower((string)($payload['transferType'] ?? 'in'));
     if ($transferType !== 'in') {
         echo json_encode(['success' => true, 'ignored' => true, 'message' => 'Bỏ qua giao dịch tiền ra (out).'], JSON_UNESCAPED_UNICODE);
@@ -77,7 +83,7 @@ if (isset($payload['data']) && is_array($payload['data'])) {
     $txIdRaw = $payload['referenceCode'] ?? $payload['id'] ?? $payload['gateway_tx_id'] ?? '';
     $transactions[] = [
         'gateway_tx_id'    => trim((string)$txIdRaw),
-        'gateway_name'     => strtoupper(trim((string)($payload['gateway_name'] ?? $payload['gateway'] ?? 'SEPAY'))),
+        'gateway_name'     => strtoupper(trim((string)($payload['gateway_name'] ?? $payload['gateway'] ?? 'SELF_HOSTED'))),
         'transfer_amount'  => (float)($payload['transferAmount'] ?? $payload['transfer_amount'] ?? $payload['amount'] ?? 0),
         'transfer_content' => (string)($payload['content'] ?? $payload['transfer_content'] ?? $payload['description'] ?? ''),
         'bank_account'     => (string)($payload['accountNumber'] ?? $payload['bank_account'] ?? VIETQR_ACCOUNT_NO),
@@ -111,4 +117,3 @@ echo json_encode([
     'results'   => $results,
 ], JSON_UNESCAPED_UNICODE);
 exit;
-?>
