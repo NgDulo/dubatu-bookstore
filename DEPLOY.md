@@ -1,27 +1,21 @@
-# Hướng dẫn Deploy Nhà Sách DUBATU (Docker / Render / TiDB Cloud)
+# Hướng dẫn Deploy — Nhà Sách DUBATU (Render Docker + TiDB Cloud + SePay)
 
-> Dự án đã được chuẩn hóa chỉ chạy môi trường Deploy (đã gỡ bỏ cấu hình XAMPP cục bộ, `seed_data.php`, `config/env.example.php` và service dev `phpMyAdmin`).
+> Dự án chạy **trực tiếp trên môi trường Deploy** (không dùng XAMPP cục bộ). Nếu muốn hiểu nhanh từng file để học, xem thêm `CODE_GUIDE.md`.
 
-## 1. Kiến trúc mã nguồn (đã tách biệt rõ ràng)
-- **Phân hệ Khách hàng (Storefront):** `index.php`, `category.php`, `book-detail.php`, `cart.php`, `cart_add.php`, `checkout.php`, `orders.php`, `login.php`, `register.php`, `logout.php`, `profile.php`, `header.php`, `footer.php`.
-- **Phân hệ Quản trị (Admin Portal độc lập):** `admin_login.php`, `admin_logout.php`, `admin.php` + các module nội bộ `admin/` (`layout_header.php`, `layout_footer.php`, `actions.php`, `data.php`, `views/*.php`).
-- **Tích hợp Thanh toán QR nội bộ & API:** `lib/LocalQr.php`, `qr_image.php` (tự sinh SVG EMVCo/NAPAS, không gọi bên thứ 3), `lib/BankSync.php`, `bank_sync.php`, `webhook_payment.php`, `order_status.php`, `api.php`.
-- **Thư viện lõi:** `config/db.php` (chỉ đọc biến môi trường Deploy), `lib/Helpers.php`, `lib/CartService.php`, `lib/OrderService.php`.
+## 1. Kiến trúc hệ thống
+- **Cửa hàng khách hàng (Storefront):** `index.php`, `category.php`, `book-detail.php`, `cart.php`, `cart_add.php`, `checkout.php`, `orders.php`, `login.php`, `register.php`, `logout.php`, `profile.php`, `header.php`, `footer.php`.
+- **Cổng quản trị (Admin Portal độc lập):** `admin_login.php`, `admin_logout.php`, `admin.php` + thư mục `admin/`.
+- **Thanh toán QR nội bộ, SePay Webhook & API:** `lib/LocalQr.php`, `qr_image.php`, `webhook_payment.php`, `order_status.php`, `lib/BankSync.php`, `bank_sync.php`, `api.php`.
+- **Lõi cấu hình & nghiệp vụ:** `config/db.php`, `lib/Helpers.php`, `lib/CartService.php`, `lib/OrderService.php`.
 
-## 2. Chạy stack Deploy (Web + MariaDB) bằng Docker Compose
-```bash
-docker compose up -d --build --remove-orphans
-```
-- **Cửa hàng khách hàng:** `http://localhost:8080`
-- **Cổng quản trị (Admin Portal):** `http://localhost:8080/admin_login.php`
-- Dữ liệu mẫu (`database/bookstoredb_deploy.sql` — 140 sách, 10 danh mục, 4 voucher, 2 tài khoản) được **tự động nạp** khi khởi tạo volume MariaDB lần đầu.
-- Tắt hệ thống: `docker compose down` (thêm `-v` nếu muốn xóa sạch dữ liệu để nạp lại).
+## 2. Triển khai trên Render + TiDB Cloud + SePay
+1. **TiDB Cloud:** Tạo Cluster Serverless, tạo database `bookstoredb` và import `database/bookstoredb_deploy.sql`.
+2. **Render (Docker Web Service):** Kết nối repo GitHub nhánh `main` (bật Auto-Deploy), cấu hình các biến môi trường `DB_HOST`, `DB_PORT=4000`, `DB_NAME=bookstoredb`, `DB_USER`, `DB_PASS`, `DB_SSL=1` (tùy chọn `WEBHOOK_SECRET` khi chạy bán hàng thật).
+3. **SePay Webhook:** Liên kết tài khoản MB Bank `009343021111` (`NGUYEN DUC LONG`) → tạo Webhook `Tiền vào` trỏ tới:
+   - **URL:** `https://<ten-service>.onrender.com/webhook_payment.php`
+   - **Auth:** `API Key` khớp với biến `WEBHOOK_SECRET` trên Render (mặc định `DUBATU-WEBHOOK-2026`).
+4. **GitHub Actions CI/CD (`.github/workflows/ci-cd.yml`):** Tự động lint PHP 8.2 và chạy smoke test bằng `docker-compose.yml` mỗi khi push lên `main`.
 
-## 3. Deploy công khai lên Render (Docker) + TiDB Cloud (MySQL/TLS)
-1. Tạo Cluster **Serverless (Free)** vùng **Singapore** trên https://tidbcloud.com, tạo database `bookstoredb` và import file `database/bookstoredb_deploy.sql`.
-2. Đẩy mã nguồn lên GitHub nhánh `main` (GitHub Actions CI/CD tự động lint PHP 8.2, kiểm thử tách biệt Admin/Khách, bảo mật `.htaccess`, QR nội bộ và luồng thanh toán thiếu/bù/thừa).
-3. Trên https://render.com chọn **New → Blueprint** (tự nhận `render.yaml`) → điền các biến môi trường `DB_HOST`, `DB_USER`, `DB_PASS` (tùy chọn `BANK_SYNC_API_URL`, `BANK_SYNC_API_TOKEN`) → **Deploy**.
-
-## 4. Tài khoản mặc định
+## 3. Tài khoản mặc định
 - **Admin Portal (`/admin_login.php`):** `admin` / `123456`
 - **Khách hàng (`/login.php`):** `user1` / `123456`

@@ -62,7 +62,7 @@
                     $meta       = getOrderStatusMeta($o['payment_status']);
                     $isTerminal      = in_array($o['payment_status'], ['Đã hủy', 'Hoàn tất'], true);
                     $isCancelPending = ($o['payment_status'] === 'Chờ xác nhận hủy');
-                    $isQrMethod      = in_array($o['payment_method'], ['BANK_QR', 'VIETQR'], true);
+                    $isQrMethod      = isQrPaymentMethod($o['payment_method']);
                     $oPaid           = (float)($o['paid_amount'] ?? 0);
                     $oOver           = (float)($o['overpaid_amount'] ?? 0);
                     $oRem            = max(0.0, (float)$o['final_amount'] - $oPaid);
@@ -164,7 +164,7 @@
                                     <input type="hidden" name="order_id" value="<?= $oid ?>">
                                     <select name="payment_status" class="bg-paper border border-[#D4CBB9] rounded-lg px-2 py-1.5 text-xs text-ink">
                                         <?php foreach (['Chờ thanh toán QR', 'Thanh toán thiếu', 'Đã thanh toán', 'Thanh toán COD', 'Đang giao', 'Hoàn tất', 'Đã hủy'] as $st): ?>
-                                            <option value="<?= $st ?>" <?= ($o['payment_status'] === $st || ($st === 'Chờ thanh toán QR' && $o['payment_status'] === 'Chờ quét VietQR')) ? 'selected' : '' ?>><?= $st ?></option>
+                                            <option value="<?= $st ?>" <?= ($o['payment_status'] === $st || ($st === 'Chờ thanh toán QR' && isWaitingQrStatus($o['payment_status']))) ? 'selected' : '' ?>><?= $st ?></option>
                                         <?php endforeach; ?>
                                     </select>
                                     <button type="submit" class="bg-forest hover:bg-forest-hover text-white font-semibold px-3 py-1.5 rounded-lg transition">Lưu</button>

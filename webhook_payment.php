@@ -11,13 +11,15 @@ require_once __DIR__ . '/lib/BankSync.php';
 
 header("Content-Type: application/json; charset=UTF-8");
 
+// Bước 1: Chỉ chấp nhận phương thức POST
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
     echo json_encode(['success' => false, 'message' => 'Chỉ hỗ trợ phương thức POST.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-// Xác thực khóa bí mật qua hàm dùng chung getHttpHeader() (hỗ trợ 3 chuẩn header)
+// Bước 2: Xác thực khóa bí mật bằng hash_equals() (chống Timing Attack).
+// Hỗ trợ 3 kiểu header: X-Webhook-Secret, secure-token (Casso), Authorization: Apikey (SePay).
 $authHeader   = getHttpHeader('Authorization');
 $secureToken  = getHttpHeader('secure-token');
 $customSecret = getHttpHeader('X-Webhook-Secret');
@@ -45,10 +47,10 @@ if (!is_array($payload)) {
     exit;
 }
 
-// Chuẩn hóa danh sách giao dịch từ 3 nguồn:
-// (1) Self-Hosted Notification / Email Forwarder (raw_message) — không đi qua bên thứ 3
+// Bước 3: Chuẩn hóa dữ liệu JSON về cùng 1 mảng $transactions từ 3 nguồn:
+// (1) Self-Hosted Notification / Email Forwarder (raw_message)
 // (2) Casso (mảng data[])
-// (3) SePay / Bank Open API / JSON chuẩn đơn lẻ
+// (3) SePay / Bank Open API / JSON đơn lẻ
 $transactions = [];
 
 if (!empty($payload['raw_message']) && is_string($payload['raw_message'])) {
@@ -69,7 +71,7 @@ if (!empty($payload['raw_message']) && is_string($payload['raw_message'])) {
             'gateway_name'     => 'CASSO',
             'transfer_amount'  => $amount,
             'transfer_content' => (string)($item['description'] ?? ''),
-            'bank_account'     => (string)($item['bank_sub_acc_id'] ?? VIETQR_ACCOUNT_NO),
+            'bank_account'     => (string)($item['bank_sub_acc_id'] ?? PAYMENT_ACCOUNT_NO),
             'transfer_time'    => (string)($item['when'] ?? date('Y-m-d H:i:s')),
             'raw_payload'      => json_encode($item, JSON_UNESCAPED_UNICODE),
         ];
@@ -86,7 +88,7 @@ if (!empty($payload['raw_message']) && is_string($payload['raw_message'])) {
         'gateway_name'     => strtoupper(trim((string)($payload['gateway_name'] ?? $payload['gateway'] ?? 'SELF_HOSTED'))),
         'transfer_amount'  => (float)($payload['transferAmount'] ?? $payload['transfer_amount'] ?? $payload['amount'] ?? 0),
         'transfer_content' => (string)($payload['content'] ?? $payload['transfer_content'] ?? $payload['description'] ?? ''),
-        'bank_account'     => (string)($payload['accountNumber'] ?? $payload['bank_account'] ?? VIETQR_ACCOUNT_NO),
+        'bank_account'     => (string)($payload['accountNumber'] ?? $payload['bank_account'] ?? PAYMENT_ACCOUNT_NO),
         'transfer_time'    => (string)($payload['transactionDate'] ?? $payload['transfer_time'] ?? date('Y-m-d H:i:s')),
         'raw_payload'      => $rawBody,
     ];
@@ -97,6 +99,7 @@ if (empty($transactions)) {
     exit;
 }
 
+// Bước 4: Đưa từng giao dịch tiền vào bộ đối soát lũy đẳng & trả HTTP 200
 $results = [];
 foreach ($transactions as $tx) {
     $res = reconcileIncomingTransfer($conn, $tx);

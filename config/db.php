@@ -34,39 +34,25 @@ if (session_status() === PHP_SESSION_NONE) {
 }
 
 // -----------------------------------------------------------------------------
-// BƯỚC 2: ĐỌC BIẾN MÔI TRƯỜNG DEPLOY (BỎ HOÀN TOÀN CẤU HÌNH LOCALHOST/XAMPP)
+// BƯỚC 2: ĐỌC BIẾN MÔI TRƯỜNG DEPLOY (Render Docker / TiDB Cloud / CI MariaDB)
+// - Chỉ đọc đúng các biến dự án đang dùng để code ngắn và dễ học.
+// - Khi chạy trên Render, DB_* được cấu hình ở tab Environment.
 // -----------------------------------------------------------------------------
-$envGet = static function (array $keys, string $default = ''): string {
-    foreach ($keys as $k) {
-        $val = getenv($k);
-        if ($val !== false && $val !== '') {
-            return (string)$val;
-        }
-        if (isset($_ENV[$k]) && $_ENV[$k] !== '') {
-            return (string)$_ENV[$k];
-        }
+function envVal(string $key, string $default = ''): string
+{
+    $val = getenv($key);
+    if ($val !== false && $val !== '') {
+        return (string)$val;
     }
-    return $default;
-};
-
-// Hỗ trợ chuỗi kết nối DATABASE_URL / MYSQL_URL chuẩn Cloud PaaS (Render, Railway, Aiven, TiDB)
-$dbUrl = $envGet(['DATABASE_URL', 'MYSQL_URL', 'JAWSDB_URL', 'CLEARDB_DATABASE_URL']);
-if ($dbUrl !== '' && ($parsedUrl = parse_url($dbUrl))) {
-    $host     = $parsedUrl['host'] ?? '';
-    $port     = (string)($parsedUrl['port'] ?? '3306');
-    $dbname   = isset($parsedUrl['path']) ? ltrim($parsedUrl['path'], '/') : '';
-    $username = isset($parsedUrl['user']) ? rawurldecode($parsedUrl['user']) : '';
-    $password = isset($parsedUrl['pass']) ? rawurldecode($parsedUrl['pass']) : '';
-    $useSsl   = (stripos($dbUrl, 'ssl') !== false || $port === '4000');
-} else {
-    $host     = $envGet(['DB_HOST', 'MYSQLHOST']);
-    $port     = $envGet(['DB_PORT', 'MYSQLPORT'], '3306');
-    $dbname   = $envGet(['DB_NAME', 'MYSQLDATABASE']);
-    $username = $envGet(['DB_USER', 'MYSQLUSER']);
-    $password = $envGet(['DB_PASS', 'DB_PASSWORD', 'MYSQLPASSWORD']);
-    $sslRaw   = strtolower($envGet(['DB_SSL', 'MYSQL_SSL']));
-    $useSsl   = in_array($sslRaw, ['1', 'true', 'yes', 'required'], true) || $port === '4000';
+    return (isset($_ENV[$key]) && $_ENV[$key] !== '') ? (string)$_ENV[$key] : $default;
 }
+
+$host     = envVal('DB_HOST');
+$port     = envVal('DB_PORT', '4000'); // TiDB Cloud dùng cổng 4000; CI MariaDB đặt 3306
+$dbname   = envVal('DB_NAME');
+$username = envVal('DB_USER');
+$password = envVal('DB_PASS');
+$useSsl   = in_array(strtolower(envVal('DB_SSL')), ['1', 'true', 'yes'], true) || $port === '4000';
 
 if ($host === '' || $dbname === '' || $username === '') {
     http_response_code(503);
@@ -74,20 +60,14 @@ if ($host === '' || $dbname === '' || $username === '') {
     die('Hệ thống chưa được cấu hình biến môi trường cơ sở dữ liệu để vận hành.');
 }
 
-// Hằng số cấu hình tài khoản ngân hàng (tự sinh QR nội bộ), Webhook & Pull Sync
-define('PAYMENT_BANK_ID',      $envGet(['PAYMENT_BANK_ID', 'VIETQR_BANK_ID'], 'MB'));
-define('PAYMENT_BANK_NAME',    $envGet(['PAYMENT_BANK_NAME', 'VIETQR_BANK_NAME'], 'MB Bank (Ngân hàng TMCP Quân Đội)'));
-define('PAYMENT_ACCOUNT_NO',   $envGet(['PAYMENT_ACCOUNT_NO', 'VIETQR_ACCOUNT_NO'], '009343021111'));
-define('PAYMENT_ACCOUNT_NAME', $envGet(['PAYMENT_ACCOUNT_NAME', 'VIETQR_ACCOUNT_NAME'], 'NGUYEN DUC LONG'));
-define('WEBHOOK_SECRET',       $envGet(['WEBHOOK_SECRET'], 'DUBATU-WEBHOOK-2026'));
-define('BANK_SYNC_API_URL',    $envGet(['BANK_SYNC_API_URL']));
-define('BANK_SYNC_API_TOKEN',  $envGet(['BANK_SYNC_API_TOKEN']));
-
-// Alias tương thích ngược cho các module cũ
-define('VIETQR_BANK_ID',      PAYMENT_BANK_ID);
-define('VIETQR_BANK_NAME',    PAYMENT_BANK_NAME);
-define('VIETQR_ACCOUNT_NO',   PAYMENT_ACCOUNT_NO);
-define('VIETQR_ACCOUNT_NAME', PAYMENT_ACCOUNT_NAME);
+// Cấu hình tài khoản nhận tiền (tự sinh mã QR nội bộ) & khóa xác thực Webhook SePay
+define('PAYMENT_BANK_ID',      envVal('PAYMENT_BANK_ID', 'MB'));
+define('PAYMENT_BANK_NAME',    envVal('PAYMENT_BANK_NAME', 'MB Bank (Ngân hàng TMCP Quân Đội)'));
+define('PAYMENT_ACCOUNT_NO',   envVal('PAYMENT_ACCOUNT_NO', '009343021111'));
+define('PAYMENT_ACCOUNT_NAME', envVal('PAYMENT_ACCOUNT_NAME', 'NGUYEN DUC LONG'));
+define('WEBHOOK_SECRET',       envVal('WEBHOOK_SECRET', 'DUBATU-WEBHOOK-2026'));
+define('BANK_SYNC_API_URL',    envVal('BANK_SYNC_API_URL'));
+define('BANK_SYNC_API_TOKEN',  envVal('BANK_SYNC_API_TOKEN'));
 
 // -----------------------------------------------------------------------------
 // BƯỚC 3: KẾT NỐI PDO & BẬT MÃ HÓA TLS CHO TIDB CLOUD (NFR-02, NFR-03)
@@ -100,8 +80,9 @@ try {
         PDO::ATTR_EMULATE_PREPARES   => false, // Prepared Statement thật tại DB engine (chống SQLi)
     ];
 
+    // Render đứng sau Reverse Proxy nên dùng header HTTP_X_FORWARDED_PROTO để nhận biết HTTPS
     if ($useSsl && defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
-        $sslCa = $envGet(['DB_SSL_CA']);
+        $sslCa = envVal('DB_SSL_CA');
         if ($sslCa !== '' && is_file($sslCa)) {
             $pdoOptions[PDO::MYSQL_ATTR_SSL_CA] = $sslCa;
         } elseif (is_file('/etc/ssl/certs/ca-certificates.crt')) {

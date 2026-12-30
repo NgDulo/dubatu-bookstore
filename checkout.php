@@ -44,114 +44,58 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $errorMsg = "Vui lòng điền đầy đủ họ tên, số điện thoại, địa chỉ nhận hàng và chọn ít nhất 1 sản phẩm.";
     } elseif (!preg_match('/^[0-9+\-\s]{8,15}$/', $formPhone)) {
         $errorMsg = "Số điện thoại chưa hợp lệ (cần từ 8–15 chữ số).";
-    } elseif (!in_array($formMethod, ['BANK_QR', 'VIETQR', 'COD'], true)) {
+    } elseif (!isQrPaymentMethod($formMethod) && $formMethod !== 'COD') {
         $errorMsg = "Phương thức thanh toán không hợp lệ.";
     } else {
-        // Sắp xếp tăng dần theo book_id trước khi khóa dòng SELECT ... FOR UPDATE nhằm tránh Deadlock (BR-04)
-        $orderedItems = [];
+        // Gom danh sách [book_id => qty] và gọi hàm đặt hàng ACID dùng chung trong lib/OrderService.php
+        $requestedQty = [];
         foreach ($selectedItems as $item) {
-            $orderedItems[(int)$item['book_id']] = $item;
+            $bid = (int)$item['book_id'];
+            $requestedQty[$bid] = ($requestedQty[$bid] ?? 0) + max(1, (int)$item['qty']);
         }
-        ksort($orderedItems);
 
-        $conn->beginTransaction();
-        try {
-            // 1. Đọc lại giá và khóa tồn kho từ CSDL (BR-01, BR-04, NFR-01)
-            $subTotal = 0;
-            $verifiedItems = [];
-            $lockStmt = $conn->prepare("SELECT book_id, title, discount_price, stock, image_url FROM books WHERE book_id = ? FOR UPDATE");
+        $res = createOrderTransaction($conn, [
+            'user_id'          => $user ? (int)$user['user_id'] : null,
+            'customer_name'    => $formName,
+            'customer_phone'   => $formPhone,
+            'customer_address' => $formAddress,
+            'payment_method'   => $formMethod,
+            'promo_code'       => $_SESSION['applied_voucher']['code'] ?? '',
+            'items'            => $requestedQty,
+            'strict_promo'     => false,
+        ]);
 
-            foreach ($orderedItems as $bid => $item) {
-                $qty = max(1, (int)$item['qty']);
-                $lockStmt->execute([$bid]);
-                $dbBook = $lockStmt->fetch();
-                if (!$dbBook || (int)$dbBook['stock'] < $qty) {
-                    $avail = $dbBook ? (int)$dbBook['stock'] : 0;
-                    throw new Exception("Sản phẩm '" . ($dbBook['title'] ?? 'đã chọn') . "' chỉ còn {$avail} cuốn trong kho, không đủ số lượng {$qty}.");
-                }
-                $unitPrice = (float)$dbBook['discount_price'];
-                $subTotal += $unitPrice * $qty;
-                $verifiedItems[] = [
-                    'book_id' => (int)$dbBook['book_id'],
-                    'title'   => $dbBook['title'],
-                    'image'   => $dbBook['image_url'],
-                    'qty'     => $qty,
-                    'price'   => $unitPrice
-                ];
+        if (!$res['ok']) {
+            if (($res['reason'] ?? '') === 'first_order_used') {
+                unset($_SESSION['applied_voucher']);
             }
-
-            // 2. Xác thực và tính lại mã giảm giá hoàn toàn phía máy chủ (BR-02, BR-03)
-            $promoCode      = $_SESSION['applied_voucher']['code'] ?? null;
-            $discountAmount = 0;
-            if ($promoCode) {
-                $promoCheck = evaluatePromotion($conn, $promoCode, (float)$subTotal, $formPhone, $user ? (int)$user['user_id'] : null);
-                if ($promoCheck['ok']) {
-                    $discountAmount = $promoCheck['discount'];
-                    $promoCode      = $promoCheck['promo']['promo_code'];
-                } elseif (($promoCheck['reason'] ?? '') === 'first_order_used') {
-                    unset($_SESSION['applied_voucher']);
-                    throw new Exception($promoCheck['message'] . ' Hệ thống đã gỡ mã, vui lòng kiểm tra lại tổng tiền và xác nhận đặt hàng.');
-                } else {
-                    $promoCode = null;
-                }
-            }
-
-            $finalAmount = max(0, $subTotal - $discountAmount);
-            $orderCode   = generateUniqueOrderCode($conn);
-            $isQrMethod  = in_array($formMethod, ['BANK_QR', 'VIETQR'], true);
-            $vietqrUrl   = $isQrMethod ? buildVietQrUrl($finalAmount, $orderCode) : null;
-            $status      = $isQrMethod ? 'Chờ thanh toán QR' : 'Thanh toán COD';
-
-            // 3. Lưu orders, order_items và trừ tồn kho / cộng lượt bán
-            $stmt = $conn->prepare("
-                INSERT INTO orders (order_code, user_id, customer_name, customer_phone, customer_address, promo_code, total_amount, discount_amount, final_amount, payment_method, payment_status, vietqr_url)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ");
-            $stmt->execute([
-                $orderCode, $user['user_id'] ?? null, $formName, $formPhone, $formAddress,
-                $promoCode, $subTotal, $discountAmount, $finalAmount, $formMethod, $status, $vietqrUrl
-            ]);
-            $orderId = (int)$conn->lastInsertId();
-
-            $itemStmt = $conn->prepare("INSERT INTO order_items (order_id, book_id, quantity, unit_price) VALUES (?, ?, ?, ?)");
-            $bookStmt = $conn->prepare("UPDATE books SET stock = stock - ?, sold_count = sold_count + ? WHERE book_id = ?");
-            foreach ($verifiedItems as $vi) {
-                $itemStmt->execute([$orderId, $vi['book_id'], $vi['qty'], $vi['price']]);
-                $bookStmt->execute([$vi['qty'], $vi['qty'], $vi['book_id']]);
-            }
-
-            $conn->commit();
+            $errorMsg = $res['message'];
+        } else {
             $orderSuccess = true;
             $orderData = [
-                'order_code'      => $orderCode,
-                'customer_name'   => $formName,
-                'customer_phone'  => $formPhone,
-                'customer_address'=> $formAddress,
-                'promo_code'      => $promoCode,
-                'sub_total'       => $subTotal,
-                'discount_amount' => $discountAmount,
-                'final_amount'    => $finalAmount,
-                'vietqr_url'      => $vietqrUrl,
-                'bank_name'       => VIETQR_BANK_NAME,
-                'acc_no'          => VIETQR_ACCOUNT_NO,
-                'acc_name'        => VIETQR_ACCOUNT_NAME,
-                'memo'            => "THANH TOAN " . $orderCode,
-                'method'          => $formMethod,
-                'items'           => $verifiedItems
+                'order_code'       => $res['order_code'],
+                'customer_name'    => $formName,
+                'customer_phone'   => $formPhone,
+                'customer_address' => $formAddress,
+                'promo_code'       => $res['promo_code'],
+                'sub_total'        => $res['total_amount'],
+                'discount_amount'  => $res['discount_amount'],
+                'final_amount'     => $res['final_amount'],
+                'vietqr_url'       => $res['qr_relative_url'],
+                'bank_name'        => PAYMENT_BANK_NAME,
+                'acc_no'           => PAYMENT_ACCOUNT_NO,
+                'acc_name'         => PAYMENT_ACCOUNT_NAME,
+                'memo'             => 'THANH TOAN ' . $res['order_code'],
+                'method'           => $res['payment_method'],
+                'items'            => $res['items'],
             ];
 
-            // 4. Chỉ xóa các sản phẩm đã đặt mua; giữ nguyên các sản phẩm chưa chọn trong giỏ
+            // Chỉ xóa các sản phẩm đã đặt mua; giữ nguyên các sản phẩm chưa chọn trong giỏ
             foreach ($selectedItems as $boughtId => $v) {
                 unset($_SESSION['cart'][$boughtId]);
             }
             unset($_SESSION['applied_voucher']);
             syncCartToDb($conn);
-
-        } catch (Exception $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollBack();
-            }
-            $errorMsg = $e->getMessage();
         }
     }
 }
@@ -208,7 +152,7 @@ require_once __DIR__ . '/header.php';
     </div>
 
     <?php if ($orderSuccess): ?>
-        <!-- HÓA ĐƠN XÁC NHẬN & MÃ VIETQR -->
+        <!-- HÓA ĐƠN XÁC NHẬN & MÃ QR CHUYỂN KHOẢN NỘI BỘ -->
         <div class="max-w-4xl mx-auto bg-white border border-sand rounded-2xl p-6 sm:p-8 shadow-sm space-y-6">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-sand">
                 <div class="flex items-start gap-3.5">
@@ -232,9 +176,9 @@ require_once __DIR__ . '/header.php';
             </div>
 
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                <!-- Cột trái: Thông tin chuyển khoản VietQR hoặc COD -->
+                <!-- Cột trái: Thông tin chuyển khoản QR nội bộ hoặc COD -->
                 <div class="lg:col-span-6 space-y-4">
-                    <?php if (in_array($orderData['method'], ['BANK_QR', 'VIETQR'], true)): ?>
+                    <?php if (isQrPaymentMethod($orderData['method'])): ?>
                         <div class="bg-paper border border-sand rounded-xl p-5 text-center space-y-4">
                             <div>
                                 <h3 class="font-serif-editorial font-bold text-base text-ink">Quét mã QR chuyển khoản</h3>
@@ -518,7 +462,7 @@ require_once __DIR__ . '/header.php';
 
                     <div class="space-y-3 text-xs">
                         <label class="flex items-start gap-3.5 p-4 rounded-xl border cursor-pointer transition hover:border-forest has-[:checked]:border-forest has-[:checked]:bg-forest-soft/40 border-sand">
-                            <input type="radio" name="payment_method" value="BANK_QR" <?= in_array($formMethod, ['BANK_QR', 'VIETQR'], true) ? 'checked' : '' ?>
+                            <input type="radio" name="payment_method" value="BANK_QR" <?= isQrPaymentMethod($formMethod) ? 'checked' : '' ?>
                                    class="mt-1 accent-[#1B4332]">
                             <div class="flex-1">
                                 <div class="flex items-center justify-between gap-2">

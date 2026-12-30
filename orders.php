@@ -52,20 +52,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['
                 $conn->commit();
                 $flashMsg = "Đã hủy đơn hàng #{$ord['order_code']} (chưa ghi nhận chuyển khoản) và hoàn lại tồn kho.";
             } elseif (canRequestCancelOrder($ord)) {
-                $reason = mb_substr(trim($_POST['cancel_reason'] ?? ''), 0, 250, 'UTF-8');
-                $conn->prepare("
-                    UPDATE orders
-                    SET prev_payment_status = ?,
-                        payment_status = 'Chờ xác nhận hủy',
-                        cancel_reason = ?,
-                        cancel_requested_at = NOW()
-                    WHERE order_id = ?
-                ")->execute([$ord['payment_status'], $reason, $cancelOrderId]);
+                $reqRes = requestCancelLockedOrder($conn, $ord, $_POST['cancel_reason'] ?? '');
                 $conn->commit();
 
-                $hasPaid = ((float)($ord['paid_amount'] ?? 0) > 0 || $ord['payment_status'] === 'Đã thanh toán');
                 $flashMsg = "Đã gửi yêu cầu hủy đơn #{$ord['order_code']}. Đơn đã chuyển sang trạng thái 'Chờ xác nhận hủy' để Quản trị viên kiểm tra."
-                    . ($hasPaid ? " Sau khi duyệt hủy, khoản tiền bạn đã chuyển sẽ được đưa vào danh sách chờ hoàn lại." : "");
+                    . ($reqRes['has_paid'] ? " Sau khi duyệt hủy, khoản tiền bạn đã chuyển sẽ được đưa vào danh sách chờ hoàn lại." : "");
             } elseif ($ord['payment_status'] === 'Chờ xác nhận hủy') {
                 throw new Exception("Đơn hàng #{$ord['order_code']} đã gửi yêu cầu hủy và đang chờ Quản trị viên xác nhận.");
             } else {
@@ -191,12 +182,12 @@ require_once __DIR__ . '/header.php';
                 $overpaidAmt  = (float)($o['overpaid_amount'] ?? 0);
                 $remainingAmt = max(0.0, $finalAmt - $paidAmt);
                 $isPartial       = ($o['payment_status'] === 'Thanh toán thiếu');
-                $isQrMethod      = in_array($o['payment_method'], ['BANK_QR', 'VIETQR'], true);
-                $canPayQr        = ($isQrMethod && in_array($o['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu'], true));
+                $isQrMethod      = isQrPaymentMethod($o['payment_method']);
+                $canPayQr        = ($isQrMethod && (isWaitingQrStatus($o['payment_status']) || $o['payment_status'] === 'Thanh toán thiếu'));
                 $canAutoCancel   = canAutoCancelOrder($o);
                 $canReqCancel    = canRequestCancelOrder($o);
                 $isCancelPending = ($o['payment_status'] === 'Chờ xác nhận hủy');
-                $localQrUrl      = buildVietQrUrl($isPartial ? $remainingAmt : $finalAmt, $o['order_code']) . '&v=' . (int)round($paidAmt);
+                $localQrUrl      = buildPaymentQrUrl($o['order_code']) . '&v=' . (int)round($paidAmt);
                 $refMeta         = getRefundStatusMeta($o['refund_status'] ?? 'NONE');
             ?>
                 <article class="bg-white border border-sand rounded-2xl overflow-hidden shadow-xs">
@@ -374,13 +365,13 @@ require_once __DIR__ . '/header.php';
         </div>
 
         <div class="bg-paper border border-sand rounded-xl p-4 space-y-2 text-xs">
-            <div class="flex justify-between"><span class="text-stone-500">Ngân hàng:</span><strong class="text-ink"><?= htmlspecialchars(VIETQR_BANK_NAME) ?></strong></div>
-            <div class="flex justify-between"><span class="text-stone-500">Chủ TK:</span><strong class="text-ink"><?= htmlspecialchars(VIETQR_ACCOUNT_NAME) ?></strong></div>
+            <div class="flex justify-between"><span class="text-stone-500">Ngân hàng:</span><strong class="text-ink"><?= htmlspecialchars(PAYMENT_BANK_NAME) ?></strong></div>
+            <div class="flex justify-between"><span class="text-stone-500">Chủ TK:</span><strong class="text-ink"><?= htmlspecialchars(PAYMENT_ACCOUNT_NAME) ?></strong></div>
             <div class="flex justify-between items-center">
                 <span class="text-stone-500">Số TK:</span>
                 <span class="inline-flex items-center gap-1.5">
-                    <strong class="font-mono-code text-forest"><?= htmlspecialchars(VIETQR_ACCOUNT_NO) ?></strong>
-                    <button type="button" onclick="copyTextValue('<?= htmlspecialchars(VIETQR_ACCOUNT_NO, ENT_QUOTES) ?>', 'số tài khoản')" class="text-stone-400 hover:text-forest"><i class="fa-regular fa-copy"></i></button>
+                    <strong class="font-mono-code text-forest"><?= htmlspecialchars(PAYMENT_ACCOUNT_NO) ?></strong>
+                    <button type="button" onclick="copyTextValue('<?= htmlspecialchars(PAYMENT_ACCOUNT_NO, ENT_QUOTES) ?>', 'số tài khoản')" class="text-stone-400 hover:text-forest"><i class="fa-regular fa-copy"></i></button>
                 </span>
             </div>
             <div class="flex justify-between"><span id="qrModalAmountLabel" class="text-stone-500">Số tiền cần chuyển:</span><strong id="qrModalAmount" class="text-terracotta text-sm"></strong></div>

@@ -36,7 +36,7 @@ class BankSync
             'gateway_name'     => 'SELF_NOTIFY',
             'transfer_amount'  => $amount,
             'transfer_content' => $text,
-            'bank_account'     => defined('VIETQR_ACCOUNT_NO') ? VIETQR_ACCOUNT_NO : '',
+            'bank_account'     => defined('PAYMENT_ACCOUNT_NO') ? PAYMENT_ACCOUNT_NO : '',
             'transfer_time'    => date('Y-m-d H:i:s'),
             'raw_payload'      => $text,
         ];
@@ -107,7 +107,7 @@ class BankSync
                 'gateway_name'     => $sourceName,
                 'transfer_amount'  => $amount,
                 'transfer_content' => $content,
-                'bank_account'     => defined('VIETQR_ACCOUNT_NO') ? VIETQR_ACCOUNT_NO : '',
+                'bank_account'     => defined('PAYMENT_ACCOUNT_NO') ? PAYMENT_ACCOUNT_NO : '',
                 'transfer_time'    => $txTime ?: date('Y-m-d H:i:s'),
                 'raw_payload'      => $line,
             ];
@@ -138,7 +138,7 @@ class BankSync
                 'gateway_name'     => strtoupper(trim((string)($item['gateway_name'] ?? $item['gateway'] ?? $defaultSource))),
                 'transfer_amount'  => $amount,
                 'transfer_content' => $content,
-                'bank_account'     => trim((string)($item['bank_account'] ?? $item['accountNumber'] ?? $item['bank_sub_acc_id'] ?? (defined('VIETQR_ACCOUNT_NO') ? VIETQR_ACCOUNT_NO : ''))),
+                'bank_account'     => trim((string)($item['bank_account'] ?? $item['accountNumber'] ?? $item['bank_sub_acc_id'] ?? (defined('PAYMENT_ACCOUNT_NO') ? PAYMENT_ACCOUNT_NO : ''))),
                 'transfer_time'    => trim((string)($item['transfer_time'] ?? $item['transactionDate'] ?? $item['when'] ?? date('Y-m-d H:i:s'))),
                 'raw_payload'      => json_encode($item, JSON_UNESCAPED_UNICODE),
             ];

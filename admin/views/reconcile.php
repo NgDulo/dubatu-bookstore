@@ -6,10 +6,7 @@
 // Ánh xạ báo cáo: FR-10, BR-07.
 // =============================================================================
 
-$scheme          = isHttpsRequest() ? 'https' : 'http';
-$hostHdr         = $_SERVER['HTTP_HOST'] ?? 'localhost';
-$baseDir         = rtrim(dirname($_SERVER['SCRIPT_NAME']), '/\\');
-$webhookEndpoint = $scheme . '://' . $hostHdr . ($baseDir ? $baseDir : '') . '/webhook_payment.php';
+$webhookEndpoint = buildAbsoluteAppUrl('webhook_payment.php');
 ?>
 <section class="space-y-5">
     <!-- 5 chỉ số kiểm soát dòng tiền & hoàn tiền thừa -->

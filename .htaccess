@@ -2,7 +2,7 @@ DirectoryIndex index.php
 Options -Indexes
 
 # Chặn truy cập trực tiếp vào file nhạy cảm & file cấu hình triển khai
-<FilesMatch "(^\.|Dockerfile|docker-compose\.yml|render\.yaml|DEPLOY\.md|env\.php|env\.example\.php|seed_data\.php|\.sql$)">
+<FilesMatch "(^\.|Dockerfile|docker-compose\.yml|render\.yaml|DEPLOY\.md|CODE_GUIDE\.md|env\.php|env\.example\.php|seed_data\.php|\.sql$)">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>

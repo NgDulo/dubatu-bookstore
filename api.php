@@ -111,7 +111,7 @@ if ($action === 'check_promo' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // =========================================================================
-// 3. POST api.php?action=create_order — Tạo đơn trong Transaction & VietQR
+// 3. POST api.php?action=create_order — Tạo đơn nguyên tử ACID & QR nội bộ
 // =========================================================================
 if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     // Kiểm tra API Key của ứng dụng đối tác (dùng hàm dùng chung getHttpHeader + hash_equals)
@@ -136,7 +136,7 @@ if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         sendJson(400, ["status" => "error", "message" => "Vui lòng nhập đầy đủ thông tin giao hàng và danh sách sách."]);
     }
 
-    if (!in_array($paymentMethod, ['BANK_QR', 'VIETQR', 'COD'], true)) {
+    if (!isQrPaymentMethod($paymentMethod) && $paymentMethod !== 'COD') {
         sendJson(400, ["status" => "error", "message" => "Phương thức thanh toán chỉ hỗ trợ BANK_QR hoặc COD."]);
     }
 
@@ -152,119 +152,48 @@ if ($action === 'create_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     }
     ksort($requestedQty);
 
-    try {
-        $conn->beginTransaction();
+    // Gọi hàm đặt hàng nguyên tử ACID dùng chung trong lib/OrderService.php
+    $res = createOrderTransaction($conn, [
+        'user_id'          => null,
+        'customer_name'    => $customerName,
+        'customer_phone'   => $customerPhone,
+        'customer_address' => $customerAddress,
+        'payment_method'   => $paymentMethod,
+        'promo_code'       => $promoCode,
+        'items'            => $requestedQty,
+        'strict_promo'     => true,
+    ]);
 
-        // 1. Đọc lại giá và khóa tồn kho từ CSDL (bỏ qua hoàn toàn giá phía client gửi)
-        $totalAmount   = 0;
-        $verifiedItems = [];
-        $lockStmt      = $conn->prepare("SELECT book_id, title, discount_price, stock FROM books WHERE book_id = ? FOR UPDATE");
-
-        foreach ($requestedQty as $bid => $qty) {
-            $lockStmt->execute([$bid]);
-            $book = $lockStmt->fetch();
-
-            if (!$book) {
-                $conn->rollBack();
-                sendJson(404, ["status" => "error", "message" => "Không tìm thấy sách có book_id = {$bid}."]);
-            }
-
-            if ((int)$book['stock'] < $qty) {
-                $conn->rollBack();
-                sendJson(409, [
-                    "status"  => "error",
-                    "message" => "Sách '{$book['title']}' chỉ còn {$book['stock']} cuốn trong kho, không đủ số lượng {$qty}."
-                ]);
-            }
-
-            $unitPrice = (float)$book['discount_price'];
-            $totalAmount += $unitPrice * $qty;
-            $verifiedItems[] = [
-                'book_id'    => (int)$book['book_id'],
-                'qty'        => $qty,
-                'unit_price' => $unitPrice
-            ];
-        }
-
-        // 2. Xác thực và tính lại Voucher phía máy chủ (BR-02, BR-03)
-        $discountAmount = 0;
-        $appliedCode    = null;
-
-        if ($promoCode !== '') {
-            $promoCheck = evaluatePromotion($conn, $promoCode, (float)$totalAmount, $customerPhone, null);
-            if (!$promoCheck['ok']) {
-                $conn->rollBack();
-                sendJson($promoCheck['code'], ["status" => "error", "message" => $promoCheck['message']]);
-            }
-            $discountAmount = $promoCheck['discount'];
-            $appliedCode    = $promoCheck['promo']['promo_code'];
-        }
-
-        $finalAmount = max(0, $totalAmount - $discountAmount);
-
-        // 3. Sinh mã đơn duy nhất DBT + 6 chữ số (BR-05)
-        $orderCode = generateUniqueOrderCode($conn);
-
-        // 4. Tự sinh URL ảnh QR SVG nội bộ & chuỗi EMVCo/NAPAS 247 (KHÔNG gọi bên thứ 3)
-        $isQrMethod    = in_array($paymentMethod, ['BANK_QR', 'VIETQR'], true);
-        $vietqrUrl     = $isQrMethod ? buildVietQrUrl($finalAmount, $orderCode) : null;
-        $qrFullUrl     = ($vietqrUrl !== null) ? buildAbsoluteAppUrl($vietqrUrl) : null;
-        $qrPayload     = $isQrMethod ? buildLocalQrPayload($finalAmount, $orderCode) : null;
-        $paymentStatus = $isQrMethod ? 'Chờ thanh toán QR' : 'Thanh toán COD';
-
-        // 5. Lưu orders, order_items và cập nhật tồn kho + lượt bán
-        $insertOrder = $conn->prepare("
-            INSERT INTO orders (
-                order_code, user_id, customer_name, customer_phone, customer_address,
-                promo_code, total_amount, discount_amount, final_amount,
-                payment_method, payment_status, vietqr_url
-            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ");
-        $insertOrder->execute([
-            $orderCode, $customerName, $customerPhone, $customerAddress,
-            $appliedCode, $totalAmount, $discountAmount, $finalAmount,
-            $paymentMethod, $paymentStatus, $vietqrUrl
-        ]);
-        $orderId = (int)$conn->lastInsertId();
-
-        $insertItem = $conn->prepare("INSERT INTO order_items (order_id, book_id, quantity, unit_price) VALUES (?, ?, ?, ?)");
-        $updateBook = $conn->prepare("UPDATE books SET stock = stock - ?, sold_count = sold_count + ? WHERE book_id = ?");
-
-        foreach ($verifiedItems as $vi) {
-            $insertItem->execute([$orderId, $vi['book_id'], $vi['qty'], $vi['unit_price']]);
-            $updateBook->execute([$vi['qty'], $vi['qty'], $vi['book_id']]);
-        }
-
-        $conn->commit();
-
-        sendJson(201, [
-            "status"          => "success",
-            "order_id"        => $orderId,
-            "order_code"      => $orderCode,
-            "total_amount"    => $totalAmount,
-            "discount_amount" => $discountAmount,
-            "final_amount"    => $finalAmount,
-            "payment_method"  => $paymentMethod,
-            "payment_status"  => $paymentStatus,
-            "qr_mode"         => $isQrMethod ? "SELF_HOSTED_EMV_NAPAS" : null,
-            "qr_url"          => $qrFullUrl,
-            "vietqr_url"      => $qrFullUrl,
-            "qr_payload"      => $qrPayload,
-            "bank_info"       => $isQrMethod ? [
-                "bank"         => VIETQR_BANK_NAME,
-                "bank_bin"     => LocalQr::resolveBankBin(VIETQR_BANK_ID),
-                "account_no"   => VIETQR_ACCOUNT_NO,
-                "account_name" => VIETQR_ACCOUNT_NAME,
-                "content"      => "THANH TOAN " . $orderCode
-            ] : null
-        ]);
-
-    } catch (Exception $e) {
-        if ($conn->inTransaction()) {
-            $conn->rollBack();
-        }
-        sendJson(500, ["status" => "error", "message" => "Lỗi xử lý đơn hàng: " . $e->getMessage()]);
+    if (!$res['ok']) {
+        sendJson($res['http_code'], ["status" => "error", "message" => $res['message']]);
     }
+
+    $isQrMethod = $res['is_qr_method'];
+    $orderCode  = $res['order_code'];
+    $qrFullUrl  = ($res['qr_relative_url'] !== null) ? buildAbsoluteAppUrl($res['qr_relative_url']) : null;
+    $qrPayload  = $isQrMethod ? buildLocalQrPayload($res['final_amount'], $orderCode) : null;
+
+    sendJson(201, [
+        "status"          => "success",
+        "order_id"        => $res['order_id'],
+        "order_code"      => $orderCode,
+        "total_amount"    => $res['total_amount'],
+        "discount_amount" => $res['discount_amount'],
+        "final_amount"    => $res['final_amount'],
+        "payment_method"  => $res['payment_method'],
+        "payment_status"  => $res['payment_status'],
+        "qr_mode"         => $isQrMethod ? "SELF_HOSTED_EMV_NAPAS" : null,
+        "qr_url"          => $qrFullUrl,
+        "vietqr_url"      => $qrFullUrl,
+        "qr_payload"      => $qrPayload,
+        "bank_info"       => $isQrMethod ? [
+            "bank"         => PAYMENT_BANK_NAME,
+            "bank_bin"     => LocalQr::resolveBankBin(PAYMENT_BANK_ID),
+            "account_no"   => PAYMENT_ACCOUNT_NO,
+            "account_name" => PAYMENT_ACCOUNT_NAME,
+            "content"      => "THANH TOAN " . $orderCode,
+        ] : null,
+    ]);
 }
 
 // Endpoint không hợp lệ

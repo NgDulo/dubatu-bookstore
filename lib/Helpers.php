@@ -156,11 +156,21 @@ function buildPaymentQrUrl(string $orderCode): string
 }
 
 /**
- * Alias giữ tương thích ngược cho các module cũ gọi buildVietQrUrl($amount, $orderCode).
+ * Kiểm tra phương thức thanh toán có phải chuyển khoản QR không.
+ * Vẫn nhận cả giá trị cũ 'VIETQR' để tương thích với đơn hàng cũ trong DB.
  */
-function buildVietQrUrl($amount, $orderCode): string
+function isQrPaymentMethod(string $method): bool
 {
-    return buildPaymentQrUrl((string)$orderCode);
+    return in_array(strtoupper(trim($method)), ['BANK_QR', 'VIETQR'], true);
+}
+
+/**
+ * Kiểm tra đơn hàng có đang ở trạng thái chờ khách quét QR không.
+ * Vẫn nhận tên cũ 'Chờ quét VietQR' để tương thích với dữ liệu cũ trong DB.
+ */
+function isWaitingQrStatus(string $status): bool
+{
+    return in_array($status, ['Chờ thanh toán QR', 'Chờ quét VietQR'], true);
 }
 
 /**

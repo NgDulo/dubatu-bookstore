@@ -10,6 +10,7 @@ require_once __DIR__ . '/config/db.php';
 header("Content-Type: application/json; charset=UTF-8");
 header("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
 
+// Bước 1: Kiểm tra bảo mật — bắt buộc truyền đủ cặp order_code + customer_phone (NFR-04)
 $code  = strtoupper(trim($_GET['order_code'] ?? ''));
 $phone = trim($_GET['phone'] ?? '');
 
@@ -51,6 +52,8 @@ $remainingAmount = $isPaid ? 0.0 : max(0.0, $finalAmount - $paidAmount);
 $isPartial       = (!$isPaid && !$isCancelled && !$isCancelPending && $paidAmount > 0 && $remainingAmount > 0);
 $isOverpaid      = ($overpaidAmount > 0);
 
+// Bước 2: Quy đổi sang 6 trạng thái gọn cho JavaScript polling mỗi 5 giây:
+// CANCELLED | CANCEL_PENDING | OVERPAID | PAID | PARTIAL_PAID | WAITING
 if ($isCancelled) {
     $reconcileState = 'CANCELLED';
 } elseif ($isCancelPending) {
@@ -76,8 +79,7 @@ $txStmt->execute([(int)$ord['order_id']]);
 $txList = $txStmt->fetchAll();
 
 // URL ảnh QR nội bộ tự cập nhật đúng số tiền còn thiếu (thêm &v= để tránh cache ảnh khi chuyển bù)
-$qrAmount = $isPartial ? $remainingAmount : $finalAmount;
-$qrUrl    = buildVietQrUrl($qrAmount, $ord['order_code']) . '&v=' . (int)round($paidAmount);
+$qrUrl = buildPaymentQrUrl($ord['order_code']) . '&v=' . (int)round($paidAmount);
 
 echo json_encode([
     'ok'               => true,
