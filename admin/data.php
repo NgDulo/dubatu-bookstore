@@ -9,8 +9,9 @@
 $totalBooks        = (int)$conn->query('SELECT COUNT(*) FROM books')->fetchColumn();
 $lowStockBooks     = (int)$conn->query('SELECT COUNT(*) FROM books WHERE stock <= 10')->fetchColumn();
 $totalOrders       = (int)$conn->query('SELECT COUNT(*) FROM orders')->fetchColumn();
-$pendingQrCount    = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE payment_status IN ('Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu')")->fetchColumn();
-$partialOrderCount = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE payment_status = 'Thanh toán thiếu'")->fetchColumn();
+$pendingQrCount     = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE payment_status IN ('Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu')")->fetchColumn();
+$pendingCancelCount = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE payment_status = 'Chờ xác nhận hủy'")->fetchColumn();
+$partialOrderCount  = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE payment_status = 'Thanh toán thiếu'")->fetchColumn();
 $pendingRefundSum  = (float)$conn->query("SELECT COALESCE(SUM(overpaid_amount), 0) FROM orders WHERE refund_status = 'CHO_HOAN_TIEN'")->fetchColumn();
 $pendingRefundCnt  = (int)$conn->query("SELECT COUNT(*) FROM orders WHERE refund_status = 'CHO_HOAN_TIEN'")->fetchColumn();
 $totalUsers        = (int)$conn->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -18,7 +19,7 @@ $revenue           = (float)$conn->query("SELECT COALESCE(SUM(final_amount), 0) 
 $totalCashIn       = (float)$conn->query('SELECT COALESCE(SUM(transfer_amount), 0) FROM payment_transactions')->fetchColumn();
 $totalTxCount      = (int)$conn->query('SELECT COUNT(*) FROM payment_transactions')->fetchColumn();
 $matchedTxCount    = (int)$conn->query("SELECT COUNT(*) FROM payment_transactions WHERE match_status IN ('KHOP_THANH_TOAN', 'DU_TIEN')")->fetchColumn();
-$anomalyTxCount    = (int)$conn->query("SELECT COUNT(*) FROM payment_transactions WHERE match_status IN ('THIEU_TIEN', 'KHONG_KHOP_MA', 'CHUYEN_SAU_HUY')")->fetchColumn();
+$anomalyTxCount    = (int)$conn->query("SELECT COUNT(*) FROM payment_transactions WHERE match_status IN ('THIEU_TIEN', 'KHONG_KHOP_MA', 'CHUYEN_SAU_HUY', 'CHUYEN_KHI_CHO_HUY')")->fetchColumn();
 
 // Cây danh mục 2 cấp (dùng chung cho dropdown lọc & modal thêm/sửa sách)
 $catTree = getCategoriesWithCounts($conn)['tree'];
@@ -46,7 +47,7 @@ if ($activeTab === 'orders') {
         $oParams[] = $lk;
         $oParams[] = $lk;
     }
-    $oStmt = $conn->prepare('SELECT * FROM orders' . $oWhere . ' ORDER BY created_at DESC LIMIT 50');
+    $oStmt = $conn->prepare("SELECT * FROM orders{$oWhere} ORDER BY CASE WHEN payment_status = 'Chờ xác nhận hủy' THEN 0 ELSE 1 END, created_at DESC LIMIT 50");
     $oStmt->execute($oParams);
     $orders = $oStmt->fetchAll();
 

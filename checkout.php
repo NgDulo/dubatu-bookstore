@@ -379,6 +379,10 @@ require_once __DIR__ . '/header.php';
                                             stopped = true;
                                             banner.className = 'text-xs px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-center justify-center gap-2 font-semibold';
                                             banner.innerHTML = '<i class="fa-solid fa-ban text-rose-600"></i><span>Đơn hàng đã bị hủy.</span>';
+                                        } else if (data.reconcile_state === 'CANCEL_PENDING') {
+                                            stopped = true;
+                                            banner.className = 'text-xs px-3.5 py-2.5 rounded-xl bg-purple-50 border border-purple-200 text-purple-900 flex items-center justify-center gap-2 font-semibold';
+                                            banner.innerHTML = '<i class="fa-solid fa-hourglass-half text-purple-600"></i><span>Đơn hàng đang ở trạng thái Chờ xác nhận hủy từ Quản trị viên.</span>';
                                         }
                                     } catch (e) {}
                                 }

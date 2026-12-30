@@ -19,8 +19,10 @@ $navItems = [
     'orders'    => [
         'label' => 'Đơn hàng',
         'icon'  => 'fa-box-open',
-        'badge' => $pendingQrCount > 0 ? $pendingQrCount : $totalOrders,
-        'badgeClass' => $pendingQrCount > 0 ? 'bg-amber-400 text-[#122B20]' : 'bg-white/15 text-[#E8E2D6]',
+        'badge' => $pendingCancelCount > 0 ? $pendingCancelCount : ($pendingQrCount > 0 ? $pendingQrCount : $totalOrders),
+        'badgeClass' => $pendingCancelCount > 0
+            ? 'bg-purple-500 text-white'
+            : ($pendingQrCount > 0 ? 'bg-amber-400 text-[#122B20]' : 'bg-white/15 text-[#E8E2D6]'),
     ],
     'reconcile' => [
         'label' => 'Đối soát & Hoàn tiền',
@@ -220,6 +222,12 @@ $navItems = [
                     <div class="bg-white border border-sand rounded-xl p-4">
                         <div class="text-[11px] text-stone-500 font-medium">Tổng đơn hàng</div>
                         <div class="font-serif-editorial text-2xl font-bold text-ink mt-1"><?= number_format($totalOrders) ?></div>
+                        <?php if ($pendingCancelCount > 0): ?>
+                            <a href="admin.php?tab=orders&status=<?= urlencode('Chờ xác nhận hủy') ?>"
+                               class="block text-[11px] font-semibold text-purple-700 hover:underline mt-1">
+                                <?= $pendingCancelCount ?> yêu cầu chờ duyệt hủy
+                            </a>
+                        <?php endif; ?>
                     </div>
                     <div class="bg-white border border-sand rounded-xl p-4">
                         <div class="text-[11px] text-stone-500 font-medium">Chờ thanh toán QR</div>

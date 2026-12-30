@@ -38,8 +38,9 @@ if (!$ord) {
 $finalAmount    = (float)$ord['final_amount'];
 $paidAmount     = (float)($ord['paid_amount'] ?? 0);
 $overpaidAmount = (float)($ord['overpaid_amount'] ?? 0);
-$isPaid         = in_array($ord['payment_status'], ['Đã thanh toán', 'Đang giao', 'Hoàn tất'], true);
-$isCancelled    = ($ord['payment_status'] === 'Đã hủy');
+$isPaid          = in_array($ord['payment_status'], ['Đã thanh toán', 'Đang giao', 'Hoàn tất'], true);
+$isCancelled     = ($ord['payment_status'] === 'Đã hủy');
+$isCancelPending = ($ord['payment_status'] === 'Chờ xác nhận hủy');
 
 // Nếu đơn đã được Admin xác nhận thủ công trước đó (paid_amount = 0 nhưng status = Đã thanh toán)
 if ($isPaid && $paidAmount <= 0) {
@@ -47,11 +48,13 @@ if ($isPaid && $paidAmount <= 0) {
 }
 
 $remainingAmount = $isPaid ? 0.0 : max(0.0, $finalAmount - $paidAmount);
-$isPartial       = (!$isPaid && !$isCancelled && $paidAmount > 0 && $remainingAmount > 0);
+$isPartial       = (!$isPaid && !$isCancelled && !$isCancelPending && $paidAmount > 0 && $remainingAmount > 0);
 $isOverpaid      = ($overpaidAmount > 0);
 
 if ($isCancelled) {
     $reconcileState = 'CANCELLED';
+} elseif ($isCancelPending) {
+    $reconcileState = 'CANCEL_PENDING';
 } elseif ($isPaid && $isOverpaid) {
     $reconcileState = 'OVERPAID';
 } elseif ($isPaid) {

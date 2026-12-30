@@ -135,6 +135,94 @@ function restoreOrderStock(PDO $conn, int $orderId): void
 }
 
 /**
+ * Kiểm tra đơn có được phép tự hủy ngay không (không cần Admin duyệt).
+ * CHỈ cho phép tự hủy khi là chuyển khoản QR đang chờ thanh toán VÀ chưa nhận đồng nào (paid_amount <= 0).
+ */
+function canAutoCancelOrder(array $order): bool
+{
+    $method = (string)($order['payment_method'] ?? '');
+    $status = (string)($order['payment_status'] ?? '');
+    $paid   = (float)($order['paid_amount'] ?? 0);
+
+    return in_array($method, ['BANK_QR', 'VIETQR'], true)
+        && $paid <= 0
+        && in_array($status, ['Chờ thanh toán QR', 'Chờ quét VietQR'], true);
+}
+
+/**
+ * Kiểm tra đơn có cần gửi yêu cầu hủy chờ Admin xác nhận không (bán tự động).
+ * Áp dụng cho: COD, đơn QR đã chuyển một phần/toàn bộ (paid_amount > 0 hoặc 'Thanh toán thiếu'/'Đã thanh toán').
+ */
+function canRequestCancelOrder(array $order): bool
+{
+    $status = (string)($order['payment_status'] ?? '');
+    if (in_array($status, ['Đang giao', 'Hoàn tất', 'Đã hủy', 'Chờ xác nhận hủy'], true)) {
+        return false;
+    }
+    if (canAutoCancelOrder($order)) {
+        return false;
+    }
+    return in_array($status, ['Thanh toán COD', 'Thanh toán thiếu', 'Đã thanh toán', 'Chờ thanh toán QR', 'Chờ quét VietQR'], true);
+}
+
+/**
+ * Suy luận trạng thái hợp lệ để khôi phục khi Admin từ chối yêu cầu hủy đơn.
+ */
+function resolveOrderStatusBeforeCancel(array $ord): string
+{
+    $allowed = ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu', 'Đã thanh toán', 'Thanh toán COD', 'Đang giao'];
+    $prev    = trim((string)($ord['prev_payment_status'] ?? ''));
+    if ($prev !== '' && in_array($prev, $allowed, true)) {
+        return $prev;
+    }
+
+    $paid   = (float)($ord['paid_amount'] ?? 0);
+    $final  = (float)($ord['final_amount'] ?? 0);
+    $method = (string)($ord['payment_method'] ?? '');
+    if ($paid >= $final && $final > 0) {
+        return 'Đã thanh toán';
+    }
+    if ($paid > 0) {
+        return 'Thanh toán thiếu';
+    }
+    return in_array($method, ['BANK_QR', 'VIETQR'], true) ? 'Chờ thanh toán QR' : 'Thanh toán COD';
+}
+
+/**
+ * Hủy đơn hàng ĐÃ ĐƯỢC KHÓA DÒNG (FOR UPDATE), hoàn tồn kho & tự ghi nhận chờ hoàn tiền nếu đã thanh toán.
+ * Luôn được gọi bên trong PDO Transaction đang mở.
+ */
+function cancelLockedOrder(PDO $conn, array $ord): array
+{
+    $orderId   = (int)$ord['order_id'];
+    $curStatus = (string)($ord['payment_status'] ?? '');
+    if (in_array($curStatus, ['Đã hủy', 'Hoàn tất'], true)) {
+        throw new Exception("Đơn #{$ord['order_code']} đã ở trạng thái kết thúc ('{$curStatus}'), không thể hủy lại.");
+    }
+
+    $paidBefore = (float)($ord['paid_amount'] ?? 0);
+    $effectivePrevStatus = ($curStatus === 'Chờ xác nhận hủy')
+        ? (string)($ord['prev_payment_status'] ?? '')
+        : $curStatus;
+
+    $refundAmount = $paidBefore;
+    if ($paidBefore <= 0 && $effectivePrevStatus === 'Đã thanh toán') {
+        $refundAmount = (float)($ord['final_amount'] ?? 0);
+    }
+
+    if ($refundAmount > 0) {
+        $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy', paid_amount = ?, overpaid_amount = ?, refund_status = 'CHO_HOAN_TIEN' WHERE order_id = ?")
+             ->execute([$refundAmount, $refundAmount, $orderId]);
+    } else {
+        $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy' WHERE order_id = ?")
+             ->execute([$orderId]);
+    }
+
+    restoreOrderStock($conn, $orderId);
+    return ['refund_amount' => $refundAmount];
+}
+
+/**
  * Nạp danh sách chi tiết sách (order_items) cho nhiều đơn bằng 1 câu SQL WHERE IN (tránh N+1 query).
  */
 function fetchOrderItemsMap(PDO $conn, array $orders): array
@@ -190,6 +278,27 @@ function applyPaymentAmountToLockedOrder(PDO $conn, array $order, float $amount)
             'remaining'     => 0.0,
             'overpaid'      => $newPaid,
             'refund_status' => 'CHO_HOAN_TIEN',
+        ];
+    }
+
+    // Nhánh 1b: Đơn đang chờ Admin xác nhận hủy (vẫn cộng dồn tránh mất tiền, cập nhật prev_payment_status)
+    if ($curStatus === 'Chờ xác nhận hủy') {
+        $newPaid          = $prevPaid + $amount;
+        $nextPrevStatus   = ($newPaid >= $expected) ? 'Đã thanh toán' : 'Thanh toán thiếu';
+        $surplus          = max(0.0, $newPaid - $expected);
+        $nextRefundStatus = ($surplus > 0) ? 'CHO_HOAN_TIEN' : ($order['refund_status'] ?? 'NONE');
+        $conn->prepare("UPDATE orders SET paid_amount = ?, prev_payment_status = ?, overpaid_amount = GREATEST(overpaid_amount, ?), refund_status = ? WHERE order_id = ?")
+             ->execute([$newPaid, $nextPrevStatus, $surplus, $nextRefundStatus, $orderId]);
+        return [
+            'match_status'  => 'CHUYEN_KHI_CHO_HUY',
+            'note'          => "Đơn #{$code} đang Chờ xác nhận hủy; khách chuyển thêm " . formatVND($amount)
+                             . " → lũy kế " . formatVND($newPaid) . " / cần " . formatVND($expected)
+                             . " (trạng thái dự phòng: {$nextPrevStatus}). Admin vui lòng kiểm tra trước khi duyệt/từ chối hủy.",
+            'order_updated' => false,
+            'paid_amount'   => $newPaid,
+            'remaining'     => max(0.0, $expected - $newPaid),
+            'overpaid'      => $surplus,
+            'refund_status' => $nextRefundStatus,
         ];
     }
 
@@ -323,7 +432,7 @@ function reconcileIncomingTransfer(PDO $conn, array $tx): array
 
         if ($extractedCode !== null) {
             $ordStmt = $conn->prepare("
-                SELECT order_id, order_code, final_amount, paid_amount, overpaid_amount, refund_status, payment_status
+                SELECT order_id, order_code, final_amount, paid_amount, overpaid_amount, refund_status, payment_status, prev_payment_status
                 FROM orders
                 WHERE order_code = ?
                 FOR UPDATE

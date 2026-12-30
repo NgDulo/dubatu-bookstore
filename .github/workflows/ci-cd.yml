@@ -108,7 +108,7 @@ jobs:
           curl -sf -X POST http://localhost:8080/webhook_payment.php \
             -H "Content-Type: application/json" \
             -H "X-Webhook-Secret: DUBATU-WEBHOOK-2026" \
-            -d "{\"raw_message\":\"SD TK 1042773894 +20,000VND ND: THANH TOAN ${ORDER_CODE}\"}" > /tmp/wh_over.json
+            -d "{\"raw_message\":\"SD TK 009343021111 +20,000VND ND: THANH TOAN ${ORDER_CODE}\"}" > /tmp/wh_over.json
           python3 -c "import json; d=json.load(open('/tmp/wh_over.json')); r=d['results'][0]; assert r['overpaid_amount']==20000 and r['refund_status']=='CHO_HOAN_TIEN'"
 
       - name: Tear down test containers

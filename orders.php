@@ -13,8 +13,10 @@ $searchPhone = trim($_GET['phone'] ?? ($_POST['lookup_phone'] ?? ''));
 $flashMsg    = '';
 $flashErr    = '';
 
-// Xử lý khách hàng tự hủy đơn khi đang ở trạng thái chờ thanh toán / COD (BR-06: hoàn tồn kho)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cancel_order') {
+// Xử lý hủy đơn bán tự động:
+// - Chuyển khoản QR chưa trả đồng nào (paid_amount <= 0) => hủy ngay & hoàn tồn kho (cancel_order)
+// - COD hoặc đã chuyển khoản (paid_amount > 0 / 'Đã thanh toán') => chuyển sang 'Chờ xác nhận hủy' để Admin duyệt (request_cancel)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['cancel_order', 'request_cancel'], true)) {
     if (!verifyCsrfToken()) {
         $flashErr = "Phiên làm việc đã hết hạn. Vui lòng thử lại.";
     } else {
@@ -45,21 +47,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cance
                 throw new Exception("Bạn không có quyền thao tác trên đơn hàng này.");
             }
 
-            if (!in_array($ord['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu', 'Thanh toán COD'], true)) {
-                throw new Exception("Chỉ có thể hủy đơn khi đơn chưa được xác nhận thanh toán đủ hoặc chưa bàn giao vận chuyển.");
-            }
+            if (canAutoCancelOrder($ord)) {
+                cancelLockedOrder($conn, $ord);
+                $conn->commit();
+                $flashMsg = "Đã hủy đơn hàng #{$ord['order_code']} (chưa ghi nhận chuyển khoản) và hoàn lại tồn kho.";
+            } elseif (canRequestCancelOrder($ord)) {
+                $reason = mb_substr(trim($_POST['cancel_reason'] ?? ''), 0, 250, 'UTF-8');
+                $conn->prepare("
+                    UPDATE orders
+                    SET prev_payment_status = ?,
+                        payment_status = 'Chờ xác nhận hủy',
+                        cancel_reason = ?,
+                        cancel_requested_at = NOW()
+                    WHERE order_id = ?
+                ")->execute([$ord['payment_status'], $reason, $cancelOrderId]);
+                $conn->commit();
 
-            $paidBeforeCancel = (float)($ord['paid_amount'] ?? 0);
-            if ($paidBeforeCancel > 0) {
-                $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy', overpaid_amount = ?, refund_status = 'CHO_HOAN_TIEN' WHERE order_id = ?")
-                     ->execute([$paidBeforeCancel, $cancelOrderId]);
+                $hasPaid = ((float)($ord['paid_amount'] ?? 0) > 0 || $ord['payment_status'] === 'Đã thanh toán');
+                $flashMsg = "Đã gửi yêu cầu hủy đơn #{$ord['order_code']}. Đơn đã chuyển sang trạng thái 'Chờ xác nhận hủy' để Quản trị viên kiểm tra."
+                    . ($hasPaid ? " Sau khi duyệt hủy, khoản tiền bạn đã chuyển sẽ được đưa vào danh sách chờ hoàn lại." : "");
+            } elseif ($ord['payment_status'] === 'Chờ xác nhận hủy') {
+                throw new Exception("Đơn hàng #{$ord['order_code']} đã gửi yêu cầu hủy và đang chờ Quản trị viên xác nhận.");
             } else {
-                $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy' WHERE order_id = ?")->execute([$cancelOrderId]);
+                throw new Exception("Không thể hủy đơn hàng #{$ord['order_code']} khi đang ở trạng thái '{$ord['payment_status']}'.");
             }
-            restoreOrderStock($conn, $cancelOrderId);
-            $conn->commit();
-            $flashMsg = "Đã hủy đơn hàng #{$ord['order_code']} và hoàn lại tồn kho."
-                . ($paidBeforeCancel > 0 ? " Số tiền " . formatVND($paidBeforeCancel) . " bạn đã chuyển trước đó đã được đưa vào danh sách chờ hoàn lại." : "");
         } catch (Exception $e) {
             if ($conn->inTransaction()) $conn->rollBack();
             $flashErr = $e->getMessage();
@@ -179,12 +190,14 @@ require_once __DIR__ . '/header.php';
                 $finalAmt     = (float)$o['final_amount'];
                 $overpaidAmt  = (float)($o['overpaid_amount'] ?? 0);
                 $remainingAmt = max(0.0, $finalAmt - $paidAmt);
-                $isPartial    = ($o['payment_status'] === 'Thanh toán thiếu');
-                $isQrMethod   = in_array($o['payment_method'], ['BANK_QR', 'VIETQR'], true);
-                $canPayQr     = ($isQrMethod && in_array($o['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu'], true));
-                $canCancel    = in_array($o['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu', 'Thanh toán COD'], true);
-                $localQrUrl   = buildVietQrUrl($isPartial ? $remainingAmt : $finalAmt, $o['order_code']) . '&v=' . (int)round($paidAmt);
-                $refMeta      = getRefundStatusMeta($o['refund_status'] ?? 'NONE');
+                $isPartial       = ($o['payment_status'] === 'Thanh toán thiếu');
+                $isQrMethod      = in_array($o['payment_method'], ['BANK_QR', 'VIETQR'], true);
+                $canPayQr        = ($isQrMethod && in_array($o['payment_status'], ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu'], true));
+                $canAutoCancel   = canAutoCancelOrder($o);
+                $canReqCancel    = canRequestCancelOrder($o);
+                $isCancelPending = ($o['payment_status'] === 'Chờ xác nhận hủy');
+                $localQrUrl      = buildVietQrUrl($isPartial ? $remainingAmt : $finalAmt, $o['order_code']) . '&v=' . (int)round($paidAmt);
+                $refMeta         = getRefundStatusMeta($o['refund_status'] ?? 'NONE');
             ?>
                 <article class="bg-white border border-sand rounded-2xl overflow-hidden shadow-xs">
                     <!-- Phần đầu đơn hàng -->
@@ -254,6 +267,20 @@ require_once __DIR__ . '/header.php';
                                         <span>Đã nhận <strong><?= formatVND($paidAmt) ?></strong> · Còn thiếu <strong class="text-terracotta"><?= formatVND($remainingAmt) ?></strong></span>
                                     </div>
                                 <?php endif; ?>
+                                <?php if ($isCancelPending): ?>
+                                    <div class="inline-flex flex-col gap-0.5 mt-1 px-2.5 py-1.5 rounded-lg bg-purple-50 border border-purple-200 text-purple-900 font-medium">
+                                        <span class="inline-flex items-center gap-1.5">
+                                            <i class="fa-solid fa-hourglass-half text-purple-600"></i>
+                                            <span>Đang chờ Quản trị viên xác nhận hủy đơn<?= !empty($o['cancel_requested_at']) ? ' (gửi lúc ' . htmlspecialchars(date('d/m/Y H:i', strtotime($o['cancel_requested_at']))) . ')' : '' ?>.</span>
+                                        </span>
+                                        <?php if (!empty($o['cancel_reason'])): ?>
+                                            <span class="text-[11px] opacity-90">Lý do: <?= htmlspecialchars($o['cancel_reason']) ?></span>
+                                        <?php endif; ?>
+                                        <?php if ($paidAmt > 0 || ($o['prev_payment_status'] ?? '') === 'Đã thanh toán'): ?>
+                                            <span class="text-[11px] text-purple-700">Nếu đã chuyển khoản, tiền sẽ được hoàn lại sau khi Admin duyệt hủy.</span>
+                                        <?php endif; ?>
+                                    </div>
+                                <?php endif; ?>
                                 <?php if ($overpaidAmt > 0): ?>
                                     <div class="inline-flex flex-wrap items-center gap-1.5 mt-1 px-2.5 py-1 rounded-lg border <?= $refMeta['bg'] ?> font-medium">
                                         <i class="fa-solid fa-rotate-left"></i>
@@ -291,8 +318,8 @@ require_once __DIR__ . '/header.php';
                                     </button>
                                 <?php endif; ?>
 
-                                <?php if ($canCancel): ?>
-                                    <form method="POST" onsubmit="return confirm('Bạn chắc chắn muốn hủy đơn hàng #<?= htmlspecialchars($o['order_code'], ENT_QUOTES) ?>?');">
+                                <?php if ($canAutoCancel): ?>
+                                    <form method="POST" onsubmit="return confirm('Đơn #<?= htmlspecialchars($o['order_code'], ENT_QUOTES) ?> chưa ghi nhận chuyển khoản. Bạn chắc chắn muốn hủy đơn ngay?');">
                                         <?= csrfField() ?>
                                         <input type="hidden" name="action" value="cancel_order">
                                         <input type="hidden" name="order_id" value="<?= $oid ?>">
@@ -300,9 +327,21 @@ require_once __DIR__ . '/header.php';
                                         <input type="hidden" name="lookup_phone" value="<?= htmlspecialchars($searchPhone) ?>">
                                         <button type="submit"
                                                 class="border border-rose-200 text-rose-700 hover:bg-rose-50 px-3.5 py-2 rounded-lg font-semibold transition">
-                                            Hủy đơn
+                                            Hủy đơn ngay
                                         </button>
                                     </form>
+                                <?php elseif ($canReqCancel): ?>
+                                    <button type="button"
+                                            onclick='openCancelRequestModal(<?= json_encode([
+                                                "order_id"       => $oid,
+                                                "order_code"     => $o["order_code"],
+                                                "is_cod"         => !$isQrMethod,
+                                                "paid_amount"    => $paidAmt,
+                                                "payment_status" => $o["payment_status"],
+                                            ], JSON_UNESCAPED_UNICODE) ?>)'
+                                            class="border border-purple-300 text-purple-800 bg-purple-50 hover:bg-purple-100 px-3.5 py-2 rounded-lg font-semibold inline-flex items-center gap-1.5 transition">
+                                        <i class="fa-solid fa-paper-plane text-[11px]"></i> Yêu cầu hủy đơn
+                                    </button>
                                 <?php endif; ?>
                             </div>
                         </div>
@@ -361,8 +400,67 @@ require_once __DIR__ . '/header.php';
     </div>
 </div>
 
+<!-- Modal gửi yêu cầu hủy đơn chờ Admin xác nhận (bán tự động) -->
+<div id="cancelRequestModal" onclick="if(event.target===this) closeCancelRequestModal()"
+     class="hidden fixed inset-0 z-50 bg-ink/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <form method="POST" class="bg-white border border-sand rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+        <?= csrfField() ?>
+        <input type="hidden" name="action" value="request_cancel">
+        <input type="hidden" name="order_id" id="cancelModalOrderId" value="">
+        <input type="hidden" name="lookup_code" value="<?= htmlspecialchars($searchCode) ?>">
+        <input type="hidden" name="lookup_phone" value="<?= htmlspecialchars($searchPhone) ?>">
+
+        <div class="flex items-center justify-between">
+            <h3 class="font-serif-editorial font-bold text-base text-ink">
+                Yêu cầu hủy đơn · <span id="cancelModalOrderCode" class="font-mono-code text-purple-700"></span>
+            </h3>
+            <button type="button" onclick="closeCancelRequestModal()" class="w-8 h-8 rounded-lg hover:bg-linen text-stone-500 flex items-center justify-center">
+                <i class="fa-solid fa-xmark"></i>
+            </button>
+        </div>
+
+        <div id="cancelModalNotice" class="text-xs px-3.5 py-2.5 rounded-xl bg-purple-50 border border-purple-200 text-purple-900 leading-relaxed"></div>
+
+        <div class="text-xs space-y-1.5">
+            <label for="cancelModalReason" class="block font-semibold text-stone-700">Lý do hủy đơn (tùy chọn)</label>
+            <textarea id="cancelModalReason" name="cancel_reason" rows="3" maxlength="250"
+                      placeholder="VD: Đổi ý, đặt nhầm số lượng hoặc muốn thay đổi địa chỉ nhận hàng..."
+                      class="w-full bg-paper border border-[#D4CBB9] focus:border-purple-500 rounded-lg px-3 py-2 text-ink focus:outline-none"></textarea>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-1 text-xs">
+            <button type="button" onclick="closeCancelRequestModal()"
+                    class="px-4 py-2 rounded-lg border border-sand text-stone-600 hover:bg-linen font-semibold transition">
+                Đóng
+            </button>
+            <button type="submit"
+                    class="px-4 py-2 rounded-lg bg-purple-700 hover:bg-purple-800 text-white font-semibold transition">
+                Gửi yêu cầu hủy
+            </button>
+        </div>
+    </form>
+</div>
+
 <script>
     let qrModalPollTimer = null;
+    function openCancelRequestModal(info) {
+        document.getElementById('cancelModalOrderId').value = info.order_id;
+        document.getElementById('cancelModalOrderCode').textContent = '#' + info.order_code;
+        document.getElementById('cancelModalReason').value = '';
+        const notice = document.getElementById('cancelModalNotice');
+        const paid = Number(info.paid_amount || 0);
+        if (paid > 0 || info.payment_status === 'Đã thanh toán') {
+            notice.textContent = 'Đơn hàng này đã ghi nhận chuyển khoản' + (paid > 0 ? ' (' + Math.round(paid).toLocaleString('vi-VN') + 'đ)' : '') + '. Để đảm bảo đối soát và hoàn tiền chính xác, yêu cầu hủy sẽ chuyển sang trạng thái Chờ xác nhận hủy để Quản trị viên kiểm tra và lập hoàn tiền.';
+        } else if (info.is_cod) {
+            notice.textContent = 'Với đơn hàng COD, yêu cầu hủy sẽ chuyển sang trạng thái Chờ xác nhận hủy để Quản trị viên kiểm tra (tránh trùng lặp khâu đóng gói/giao hàng).';
+        } else {
+            notice.textContent = 'Yêu cầu hủy sẽ được gửi đến Quản trị viên xác nhận trước khi hủy chính thức và hoàn lại tồn kho.';
+        }
+        document.getElementById('cancelRequestModal').classList.remove('hidden');
+    }
+    function closeCancelRequestModal() {
+        document.getElementById('cancelRequestModal').classList.add('hidden');
+    }
     function openPaymentQrModal(info) {
         if (qrModalPollTimer) { clearInterval(qrModalPollTimer); qrModalPollTimer = null; }
         document.getElementById('qrModalOrderCode').textContent = '#' + info.code;
@@ -399,6 +497,11 @@ require_once __DIR__ . '/header.php';
                         banner.textContent = 'Đã nhận ' + Math.round(d.paid_amount).toLocaleString('vi-VN') + 'đ — Còn thiếu ' + Math.round(d.remaining_amount).toLocaleString('vi-VN') + 'đ (mã QR đã cập nhật)!';
                         document.getElementById('qrModalAmount').textContent = Math.round(d.remaining_amount).toLocaleString('vi-VN') + 'đ';
                         document.getElementById('qrModalImg').src = d.qr_url;
+                    } else if (d.reconcile_state === 'CANCEL_PENDING') {
+                        clearInterval(qrModalPollTimer);
+                        qrModalPollTimer = null;
+                        banner.className = 'text-xs px-3 py-2 rounded-xl bg-purple-50 border border-purple-300 text-purple-900 text-center font-semibold';
+                        banner.textContent = 'Đơn hàng đang chờ Quản trị viên xác nhận hủy.';
                     }
                 } catch (e) {}
             }, 5000);

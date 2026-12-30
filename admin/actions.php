@@ -25,14 +25,14 @@ try {
         $activeTab = 'orders';
         $oid       = intval($_POST['order_id'] ?? 0);
         $newStatus = trim($_POST['payment_status'] ?? '');
-        $allowed   = ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu', 'Đã thanh toán', 'Thanh toán COD', 'Đang giao', 'Hoàn tất', 'Đã hủy'];
+        $allowed   = ['Chờ thanh toán QR', 'Chờ quét VietQR', 'Thanh toán thiếu', 'Đã thanh toán', 'Thanh toán COD', 'Chờ xác nhận hủy', 'Đang giao', 'Hoàn tất', 'Đã hủy'];
 
         if (!in_array($newStatus, $allowed, true)) {
             throw new Exception('Trạng thái đơn hàng không hợp lệ.');
         }
 
         $conn->beginTransaction();
-        $lockOrd = $conn->prepare('SELECT order_id, order_code, final_amount, paid_amount, payment_status FROM orders WHERE order_id = ? FOR UPDATE');
+        $lockOrd = $conn->prepare('SELECT order_id, order_code, final_amount, paid_amount, payment_method, payment_status, prev_payment_status FROM orders WHERE order_id = ? FOR UPDATE');
         $lockOrd->execute([$oid]);
         $ord = $lockOrd->fetch();
 
@@ -48,20 +48,80 @@ try {
             // Khóa trạng thái kết thúc (BR-06): tránh hoàn tồn kho lặp 2 lần
             throw new Exception("Đơn #{$ord['order_code']} đã ở trạng thái kết thúc ('{$oldStatus}'), không thể thay đổi ngược lại.");
         } else {
-            $paidBefore = (float)($ord['paid_amount'] ?? 0);
-            if ($newStatus === 'Đã hủy' && $paidBefore > 0) {
-                $conn->prepare("UPDATE orders SET payment_status = 'Đã hủy', overpaid_amount = ?, refund_status = 'CHO_HOAN_TIEN' WHERE order_id = ?")
-                     ->execute([$paidBefore, $oid]);
-            } else {
-                $conn->prepare('UPDATE orders SET payment_status = ? WHERE order_id = ?')->execute([$newStatus, $oid]);
-            }
             if ($newStatus === 'Đã hủy') {
-                restoreOrderStock($conn, $oid);
+                $cancelRes  = cancelLockedOrder($conn, $ord);
+                $refundAmt  = $cancelRes['refund_amount'];
+                $conn->commit();
+                $msg = "Đã cập nhật đơn #{$ord['order_code']} sang 'Đã hủy' và tự động hoàn lại tồn kho"
+                    . ($refundAmt > 0 ? ' (ghi nhận chờ hoàn ' . formatVND($refundAmt) . ' khách đã chuyển).' : '.');
+            } elseif ($newStatus === 'Chờ xác nhận hủy') {
+                $conn->prepare("UPDATE orders SET prev_payment_status = ?, payment_status = 'Chờ xác nhận hủy', cancel_requested_at = NOW() WHERE order_id = ?")
+                     ->execute([$oldStatus, $oid]);
+                $conn->commit();
+                $msg = "Đã chuyển đơn #{$ord['order_code']} sang 'Chờ xác nhận hủy'.";
+            } else {
+                if ($oldStatus === 'Chờ xác nhận hủy') {
+                    $conn->prepare('UPDATE orders SET payment_status = ?, prev_payment_status = NULL, cancel_requested_at = NULL WHERE order_id = ?')
+                         ->execute([$newStatus, $oid]);
+                } else {
+                    $conn->prepare('UPDATE orders SET payment_status = ? WHERE order_id = ?')->execute([$newStatus, $oid]);
+                }
+                $conn->commit();
+                $msg = "Đã cập nhật đơn #{$ord['order_code']} sang '{$newStatus}'.";
             }
-            $conn->commit();
-            $msg = "Đã cập nhật đơn #{$ord['order_code']} sang '{$newStatus}'"
-                . ($newStatus === 'Đã hủy' ? ' và tự động hoàn lại tồn kho' . ($paidBefore > 0 ? ' (ghi nhận chờ hoàn ' . formatVND($paidBefore) . ' khách đã chuyển).' : '.') : '.');
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1b. DUYỆT YÊU CẦU HỦY ĐƠN TỪ KHÁCH HÀNG (HOÀN KHO + ĐƯA VÀO HOÀN TIỀN NẾU ĐÃ TRẢ)
+    // -------------------------------------------------------------------------
+    elseif ($formType === 'approve_cancel') {
+        $activeTab = 'orders';
+        $oid       = intval($_POST['order_id'] ?? 0);
+
+        $conn->beginTransaction();
+        $lockOrd = $conn->prepare('SELECT order_id, order_code, final_amount, paid_amount, payment_method, payment_status, prev_payment_status FROM orders WHERE order_id = ? FOR UPDATE');
+        $lockOrd->execute([$oid]);
+        $ord = $lockOrd->fetch();
+
+        if (!$ord) {
+            throw new Exception('Không tìm thấy đơn hàng.');
+        }
+        if ($ord['payment_status'] !== 'Chờ xác nhận hủy') {
+            throw new Exception("Đơn #{$ord['order_code']} không ở trạng thái 'Chờ xác nhận hủy'.");
+        }
+
+        $cancelRes = cancelLockedOrder($conn, $ord);
+        $refundAmt = $cancelRes['refund_amount'];
+        $conn->commit();
+        $msg = "Đã duyệt hủy đơn #{$ord['order_code']} và hoàn lại tồn kho"
+            . ($refundAmt > 0 ? ' (đã chuyển ' . formatVND($refundAmt) . ' vào danh sách Chờ hoàn tiền ở tab Đối soát & Hoàn tiền).' : '.');
+    }
+
+    // -------------------------------------------------------------------------
+    // 1c. TỪ CHỐI YÊU CẦU HỦY ĐƠN & KHÔI PHỤC TRẠNG THÁI TRƯỚC ĐÓ
+    // -------------------------------------------------------------------------
+    elseif ($formType === 'reject_cancel') {
+        $activeTab = 'orders';
+        $oid       = intval($_POST['order_id'] ?? 0);
+
+        $conn->beginTransaction();
+        $lockOrd = $conn->prepare('SELECT order_id, order_code, final_amount, paid_amount, payment_method, payment_status, prev_payment_status FROM orders WHERE order_id = ? FOR UPDATE');
+        $lockOrd->execute([$oid]);
+        $ord = $lockOrd->fetch();
+
+        if (!$ord) {
+            throw new Exception('Không tìm thấy đơn hàng.');
+        }
+        if ($ord['payment_status'] !== 'Chờ xác nhận hủy') {
+            throw new Exception("Đơn #{$ord['order_code']} không ở trạng thái 'Chờ xác nhận hủy'.");
+        }
+
+        $restoreStatus = resolveOrderStatusBeforeCancel($ord);
+        $conn->prepare("UPDATE orders SET payment_status = ?, prev_payment_status = NULL, cancel_reason = '', cancel_requested_at = NULL WHERE order_id = ?")
+             ->execute([$restoreStatus, $oid]);
+        $conn->commit();
+        $msg = "Đã từ chối yêu cầu hủy đơn #{$ord['order_code']} và khôi phục về trạng thái '{$restoreStatus}'.";
     }
 
     // -------------------------------------------------------------------------
@@ -274,7 +334,7 @@ try {
         if ($txRow['match_status'] !== 'KHONG_KHOP_MA') {
             throw new Exception("Giao dịch #{$txId} đã được gán vào đơn hàng trước đó.");
         }
-        $ordStmt = $conn->prepare('SELECT order_id, order_code, final_amount, paid_amount, overpaid_amount, refund_status, payment_status FROM orders WHERE order_code = ? FOR UPDATE');
+        $ordStmt = $conn->prepare('SELECT order_id, order_code, final_amount, paid_amount, overpaid_amount, refund_status, payment_status, prev_payment_status FROM orders WHERE order_code = ? FOR UPDATE');
         $ordStmt->execute([$targetCode]);
         $ordRow = $ordStmt->fetch();
         if (!$ordRow) {

@@ -70,7 +70,7 @@
                                 <i class="fa-solid fa-money-bill-wave text-[#E8C58E]"></i> Thanh toán COD
                             </span>
                             <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-white/10 text-[#E6E0D5] border border-white/10">
-                                <i class="fa-solid fa-building-columns text-[#E8C58E]"></i> Vietcombank
+                                <i class="fa-solid fa-building-columns text-[#E8C58E]"></i> MB Bank
                             </span>
                         </div>
                     </div>

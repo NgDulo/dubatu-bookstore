@@ -67,7 +67,7 @@ $webhookEndpoint = $scheme . '://' . $hostHdr . ($baseDir ? $baseDir : '') . '/w
                 <input type="hidden" name="form_type" value="import_statement">
                 <label class="block text-stone-700 font-semibold">Đối soát hàng loạt từ Sao kê CSV/JSON hoặc Tin nhắn biến động ngân hàng:</label>
                 <textarea name="statement_text" rows="3"
-                          placeholder="VD tin nhắn: SD TK 1042773894 +129,600VND ND: THANH TOAN DBT638699&#10;Hoặc CSV: TX001,2026-12-30 18:30:00,100000,THANH TOAN DBT638699"
+                          placeholder="VD tin nhắn: SD TK <?= htmlspecialchars(PAYMENT_ACCOUNT_NO, ENT_QUOTES) ?> +129,600VND ND: THANH TOAN DBT638699&#10;Hoặc CSV: TX001,2026-12-30 18:30:00,100000,THANH TOAN DBT638699"
                           class="w-full bg-paper border border-[#D4CBB9] rounded-lg px-3 py-2 text-ink font-mono-code text-[11px]"></textarea>
                 <div class="flex flex-wrap gap-2">
                     <button type="submit" class="bg-ink hover:bg-stone-800 text-white font-semibold px-4 py-2 rounded-lg transition">
@@ -204,6 +204,7 @@ $webhookEndpoint = $scheme . '://' . $hostHdr . ($baseDir ? $baseDir : '') . '/w
                     <option value="KHONG_KHOP_MA" <?= $txFilterStatus === 'KHONG_KHOP_MA' ? 'selected' : '' ?>>Không khớp mã đơn</option>
                     <option value="DA_THANH_TOAN_TRUOC" <?= $txFilterStatus === 'DA_THANH_TOAN_TRUOC' ? 'selected' : '' ?>>Chuyển thêm đơn đã TT</option>
                     <option value="CHUYEN_SAU_HUY" <?= $txFilterStatus === 'CHUYEN_SAU_HUY' ? 'selected' : '' ?>>Chuyển vào đơn đã hủy</option>
+                    <option value="CHUYEN_KHI_CHO_HUY" <?= $txFilterStatus === 'CHUYEN_KHI_CHO_HUY' ? 'selected' : '' ?>>Chuyển khi chờ duyệt hủy</option>
                 </select>
                 <button type="submit" class="bg-forest text-white font-semibold px-3.5 py-1.5 rounded-lg">Lọc</button>
             </form>

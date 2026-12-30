@@ -24,13 +24,13 @@ services:
       - key: WEBHOOK_SECRET
         value: "DUBATU-WEBHOOK-2026"
       - key: PAYMENT_BANK_ID
-        value: "VCB"
+        value: "MB"
       - key: PAYMENT_BANK_NAME
-        value: "Vietcombank (Ngân hàng TMCP Ngoại Thương VN)"
+        value: "MB Bank (Ngân hàng TMCP Quân Đội)"
       - key: PAYMENT_ACCOUNT_NO
-        value: "1042773894"
+        value: "009343021111"
       - key: PAYMENT_ACCOUNT_NAME
-        value: "LE ANH TU"
+        value: "NGUYEN DUC LONG"
       - key: BANK_SYNC_API_URL
         sync: false
       - key: BANK_SYNC_API_TOKEN

@@ -197,6 +197,8 @@ function getOrderStatusMeta(string $status): array
             return ['bg' => 'bg-emerald-50 text-emerald-800 border-emerald-200', 'dot' => 'bg-emerald-500', 'icon' => 'fa-circle-check'];
         case 'Thanh toán COD':
             return ['bg' => 'bg-sky-50 text-sky-800 border-sky-200', 'dot' => 'bg-sky-500', 'icon' => 'fa-truck'];
+        case 'Chờ xác nhận hủy':
+            return ['bg' => 'bg-purple-50 text-purple-800 border-purple-300', 'dot' => 'bg-purple-500', 'icon' => 'fa-hourglass-half'];
         case 'Đang giao':
             return ['bg' => 'bg-indigo-50 text-indigo-800 border-indigo-200', 'dot' => 'bg-indigo-500', 'icon' => 'fa-truck-fast'];
         case 'Hoàn tất':
@@ -223,6 +225,8 @@ function getReconcileStatusMeta(string $matchStatus): array
             return ['label' => 'Chuyển thêm đơn đã TT', 'bg' => 'bg-purple-50 text-purple-800 border-purple-200'];
         case 'CHUYEN_SAU_HUY':
             return ['label' => 'Chuyển vào đơn đã hủy', 'bg' => 'bg-rose-50 text-rose-800 border-rose-300'];
+        case 'CHUYEN_KHI_CHO_HUY':
+            return ['label' => 'Chuyển khi chờ duyệt hủy', 'bg' => 'bg-purple-50 text-purple-800 border-purple-300'];
         default:
             return ['label' => $matchStatus, 'bg' => 'bg-stone-100 text-stone-700 border-stone-200'];
     }

@@ -75,10 +75,10 @@ if ($host === '' || $dbname === '' || $username === '') {
 }
 
 // Hằng số cấu hình tài khoản ngân hàng (tự sinh QR nội bộ), Webhook & Pull Sync
-define('PAYMENT_BANK_ID',      $envGet(['PAYMENT_BANK_ID', 'VIETQR_BANK_ID'], 'VCB'));
-define('PAYMENT_BANK_NAME',    $envGet(['PAYMENT_BANK_NAME', 'VIETQR_BANK_NAME'], 'Vietcombank (Ngân hàng TMCP Ngoại Thương VN)'));
-define('PAYMENT_ACCOUNT_NO',   $envGet(['PAYMENT_ACCOUNT_NO', 'VIETQR_ACCOUNT_NO'], '1042773894'));
-define('PAYMENT_ACCOUNT_NAME', $envGet(['PAYMENT_ACCOUNT_NAME', 'VIETQR_ACCOUNT_NAME'], 'LE ANH TU'));
+define('PAYMENT_BANK_ID',      $envGet(['PAYMENT_BANK_ID', 'VIETQR_BANK_ID'], 'MB'));
+define('PAYMENT_BANK_NAME',    $envGet(['PAYMENT_BANK_NAME', 'VIETQR_BANK_NAME'], 'MB Bank (Ngân hàng TMCP Quân Đội)'));
+define('PAYMENT_ACCOUNT_NO',   $envGet(['PAYMENT_ACCOUNT_NO', 'VIETQR_ACCOUNT_NO'], '009343021111'));
+define('PAYMENT_ACCOUNT_NAME', $envGet(['PAYMENT_ACCOUNT_NAME', 'VIETQR_ACCOUNT_NAME'], 'NGUYEN DUC LONG'));
 define('WEBHOOK_SECRET',       $envGet(['WEBHOOK_SECRET'], 'DUBATU-WEBHOOK-2026'));
 define('BANK_SYNC_API_URL',    $envGet(['BANK_SYNC_API_URL']));
 define('BANK_SYNC_API_TOKEN',  $envGet(['BANK_SYNC_API_TOKEN']));
@@ -115,7 +115,7 @@ try {
     // -------------------------------------------------------------------------
     // BƯỚC 4: TỰ ĐẢM BẢO BẢNG/CỘT ĐỐI SOÁT DÒNG TIỀN (CHẠY 1 LẦN/PHIÊN)
     // -------------------------------------------------------------------------
-    if (empty($_SESSION['_dubatu_schema_v3_checked'])) {
+    if (empty($_SESSION['_dubatu_schema_v4_checked'])) {
         $conn->exec("
             CREATE TABLE IF NOT EXISTS user_cart (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -149,10 +149,13 @@ try {
         ");
 
         $orderColsToEnsure = [
-            'paid_amount'     => "ALTER TABLE orders ADD COLUMN paid_amount DECIMAL(18,0) NOT NULL DEFAULT 0",
-            'overpaid_amount' => "ALTER TABLE orders ADD COLUMN overpaid_amount DECIMAL(18,0) NOT NULL DEFAULT 0",
-            'refund_status'   => "ALTER TABLE orders ADD COLUMN refund_status VARCHAR(30) NOT NULL DEFAULT 'NONE'",
-            'refund_note'     => "ALTER TABLE orders ADD COLUMN refund_note VARCHAR(300) DEFAULT ''",
+            'paid_amount'         => "ALTER TABLE orders ADD COLUMN paid_amount DECIMAL(18,0) NOT NULL DEFAULT 0",
+            'overpaid_amount'     => "ALTER TABLE orders ADD COLUMN overpaid_amount DECIMAL(18,0) NOT NULL DEFAULT 0",
+            'refund_status'       => "ALTER TABLE orders ADD COLUMN refund_status VARCHAR(30) NOT NULL DEFAULT 'NONE'",
+            'refund_note'         => "ALTER TABLE orders ADD COLUMN refund_note VARCHAR(300) DEFAULT ''",
+            'prev_payment_status' => "ALTER TABLE orders ADD COLUMN prev_payment_status VARCHAR(50) DEFAULT NULL",
+            'cancel_reason'       => "ALTER TABLE orders ADD COLUMN cancel_reason VARCHAR(300) DEFAULT ''",
+            'cancel_requested_at' => "ALTER TABLE orders ADD COLUMN cancel_requested_at DATETIME DEFAULT NULL",
         ];
         foreach ($orderColsToEnsure as $colName => $alterSql) {
             try {
@@ -164,7 +167,7 @@ try {
                 error_log('[DUBATU] Auto-migration skip (' . $colName . '): ' . $e->getMessage());
             }
         }
-        $_SESSION['_dubatu_schema_v3_checked'] = true;
+        $_SESSION['_dubatu_schema_v4_checked'] = true;
     }
 } catch (PDOException $e) {
     http_response_code(503);
